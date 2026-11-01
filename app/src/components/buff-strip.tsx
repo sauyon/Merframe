@@ -12,8 +12,10 @@ import type { BuffTimer, TextSize } from "@/types";
 // text size; that only scales the numbers. The dots are measured in game at 2160p: 15 units
 // apart, centred 77.5 units below the middle.
 //
-// An ability keeping up several buffs at once, like Tribute, shows the one that runs out
-// first, with a pip under it for each buff.
+// An ability keeping up several buffs at once, like Tribute, has a pip under its number for
+// each buff. When the ability draws its own widget for them, the number and pips follow it:
+// the number is the buff the widget shows largest, its pip first and larger, and cycling in
+// game cycles them. Otherwise the number is the buff that runs out first.
 const SIZE = 440;
 const CENTRE = SIZE / 2;
 /** Ability slots in the strip. */
@@ -35,6 +37,8 @@ const TEXT_SCALE: Record<TextSize, number> = {
 };
 /** Pips under a slot's number, one per buff the ability keeps up. */
 const PIP_RADIUS = 1.1;
+/** The pip of the buff the number shows, when the ability's own widget picks it. */
+const LEAD_PIP_RADIUS = 1.6;
 const PIP_GAP = 3.6;
 /** Extra room between the ability slots and the other buffs, in pitches. */
 const GROUP_GAP = 0.5;
@@ -98,7 +102,7 @@ function Pips({
           key={buff.id}
           cx={start + index * PIP_GAP}
           cy={y}
-          r={PIP_RADIUS}
+          r={buff.rank === 0 ? LEAD_PIP_RADIUS : PIP_RADIUS}
           fill={colourOf(buff, now)}
           fillOpacity={0.92}
         />
@@ -159,10 +163,21 @@ function Icon({ name, x }: { name: string; x: number }) {
   );
 }
 
-/** Of several buffs from one ability, the running one that ends first. */
+/** Of several buffs from one ability, the one its widget shows largest, else the running
+ * one that ends first. */
 function pick(buffs: BuffTimer[]) {
+  const lead = buffs.find((buff) => buff.rank === 0);
+  if (lead) {
+    return lead;
+  }
   const end = (buff: BuffTimer) => buff.ends_at ?? Number.POSITIVE_INFINITY;
   return buffs.reduce((best, buff) => (end(buff) < end(best) ? buff : best));
+}
+
+/** One ability's buffs in its widget's order, when it has one. */
+function ordered(buffs: BuffTimer[]) {
+  const rank = (buff: BuffTimer) => buff.rank ?? Number.POSITIVE_INFINITY;
+  return [...buffs].sort((a, b) => rank(a) - rank(b));
 }
 
 /** Where the `index`th other buff goes: alternately right then left of the ability slots. */
@@ -184,7 +199,7 @@ export function BuffStrip({
   const fontSize = FONT_SIZE * TEXT_SCALE[textSize];
   const slots = Array.from({ length: SLOTS }, (_, index) => ({
     x: slotX(index - (SLOTS - 1) / 2),
-    buffs: buffs.filter((buff) => buff.slot === index + 1),
+    buffs: ordered(buffs.filter((buff) => buff.slot === index + 1)),
   }));
   const others = buffs.filter(
     (buff) => buff.slot === null || buff.slot > SLOTS,

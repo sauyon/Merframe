@@ -182,16 +182,17 @@ impl BuffSource for AbilityHudSource {
             .iter()
             .enumerate()
             .filter_map(|(hud, &table)| Some((hud, ability_hud(reader, table)?)))
-            .flat_map(|(hud, (ability, timers))| {
-                timers
+            .flat_map(|(hud, (ability, entries))| {
+                entries
                     .into_iter()
                     .enumerate()
-                    .filter(|&(_, seconds)| seconds > 0.0)
-                    .map(move |(entry, seconds)| Reading {
-                        id: format!("ability{ability}:hud{hud}.{entry}"),
+                    .filter(|(_, entry)| entry.seconds > 0.0)
+                    .map(move |(index, entry)| Reading {
+                        id: format!("ability{ability}:hud{hud}.{index}"),
                         label: String::new(),
                         slot: u8::try_from(ability + 1).ok(),
-                        remaining: f64::from(seconds),
+                        rank: u8::try_from(entry.rank).ok(),
+                        remaining: f64::from(entry.seconds),
                     })
             })
             .collect();
@@ -317,6 +318,7 @@ impl BuffSource for AbilityTimerSource {
                 id: format!("ability{}:{:x}", timer.ability, timer.key),
                 label: String::new(),
                 slot: u8::try_from(timer.ability + 1).ok(),
+                rank: None,
                 remaining: f64::from(timer.remaining),
             })
             .collect();
@@ -383,6 +385,7 @@ fn timers(shown: &[Shown], now_ms: f64, icons: &[(String, String)]) -> Vec<BuffT
                 id: buff.id.clone(),
                 label: buff.label.clone(),
                 slot,
+                rank: buff.rank,
                 icon: slot.is_none().then(|| icon(&buff.id, icons)).flatten(),
                 total: buff.total,
                 ends_at: buff.remaining.map(|left| (now_ms + left * 1000.0).round()),
@@ -427,6 +430,7 @@ fn same(now: &[BuffTimer], sent: &[BuffTimer]) -> bool {
             a.id == b.id
                 && a.label == b.label
                 && a.slot == b.slot
+                && a.rank == b.rank
                 && a.icon == b.icon
                 && (a.total - b.total).abs() < REFRESH_JUMP
                 && match (a.ends_at, b.ends_at) {
@@ -443,6 +447,8 @@ struct Reading {
     label: String,
     /// The ability slot, counted from 1, when the source knows it; otherwise found by name.
     slot: Option<u8>,
+    /// Where the ability's own HUD draws it, 0 being the one it shows largest.
+    rank: Option<u8>,
     remaining: f64,
 }
 
@@ -474,6 +480,7 @@ impl Ticking {
                 id: format!("{}#{}", e.name_tag, e.id),
                 label: label(&e.name_tag),
                 slot: None,
+                rank: None,
                 remaining: f64::from(e.data),
             })
             .collect()
@@ -512,6 +519,7 @@ struct Shown {
     id: String,
     label: String,
     slot: Option<u8>,
+    rank: Option<u8>,
     /// `None` once the buff has dropped off.
     remaining: Option<f64>,
     total: f64,
@@ -553,6 +561,7 @@ impl Tracker {
                     shown.remaining = Some(reading.remaining);
                     shown.label.clone_from(&reading.label);
                     shown.slot = reading.slot;
+                    shown.rank = reading.rank;
                     entry.gone_at = None;
                 }
                 None => self.entries.push(Entry {
@@ -560,6 +569,7 @@ impl Tracker {
                         id: reading.id.clone(),
                         label: reading.label.clone(),
                         slot: reading.slot,
+                        rank: reading.rank,
                         remaining: Some(reading.remaining),
                         total: reading.remaining,
                     },
@@ -617,6 +627,7 @@ mod tests {
             id: id.into(),
             label: id.into(),
             slot: None,
+            rank: None,
             remaining,
         }
     }
@@ -768,6 +779,7 @@ mod tests {
             id: format!("{id}#1"),
             label: String::new(),
             slot: slot(&format!("{id}#1"), &titania),
+            rank: None,
             remaining: Some(5.0),
             total: 10.0,
         };
@@ -797,6 +809,7 @@ mod tests {
             id: format!("ability1:{key:x}"),
             label: String::new(),
             slot: Some(2),
+            rank: None,
             remaining,
         };
         let tray = vec![
@@ -821,6 +834,7 @@ mod tests {
             id: "a".into(),
             label: "A".into(),
             slot: None,
+            rank: None,
             remaining: Some(10.0),
             total: 20.0,
         }];
