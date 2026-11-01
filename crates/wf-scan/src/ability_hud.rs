@@ -1,25 +1,33 @@
 //! Custom ability HUDs: widgets an ability's Lua script draws for buffs it keeps up, like
-//! Tribute's quiver of buffs above the weapon. Such a script names the suit ability it
-//! belongs to and keeps a list of entries, each with the seconds it has left and where the
-//! widget draws it; that shape is all this looks for, not any one ability.
+//! Tribute's quiver of buffs above the weapon. Such a widget names the suit ability it
+//! belongs to, keeps a list of entries each with the seconds it has left, and which entry
+//! the player has switched to; that shape is all this looks for, not any one ability.
+//!
+//! The ability scripts describe their buffs too: a table per buff with a `uid`, its place in
+//! the widget's list, and the HUD buff type it shows as, keyed by the buff's name.
+
+use std::collections::BTreeMap;
 
 use wf_mem::MemoryReader;
 
 use crate::lua::{LuaState, LuaTable, LuaValue};
 
 const ABILITY_INDEX: &str = "mPowerSuitAbilityIndex";
+const SWITCHED_TO: &str = "mAbilitySwitchProp";
 const TIMER: &str = "Timer";
-const SCALE: &str = "xScale";
-const TOP: &str = "Y";
+const BUFF_ID: &str = "uid";
+const BUFF_TYPE: &str = "abilityHudBuffType";
 
-/// One buff an ability HUD shows.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct HudEntry {
-    /// Seconds left.
-    pub seconds: f32,
-    /// Its place in the widget as the game draws it now: 0 for the one it shows largest,
-    /// then the rest from the top. Cycling between buffs in game moves these.
-    pub rank: usize,
+/// What an ability HUD shows now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AbilityHud {
+    /// The suit ability, from 0, it belongs to.
+    pub ability: usize,
+    /// Seconds left on each entry, 0 for ones not running.
+    pub timers: Vec<f32>,
+    /// The entry the player has switched to, which the widget shows largest and the next
+    /// cast applies.
+    pub selected: Option<usize>,
 }
 
 /// The scripts drawing ability HUDs, as their tables.
@@ -31,54 +39,83 @@ pub fn ability_huds<R: MemoryReader + ?Sized>(reader: &R, lua: &LuaState) -> Vec
         .collect()
 }
 
-/// The suit ability, from 0, that the HUD `table` belongs to, and its entries. `None` once the
-/// table no longer looks like an ability HUD.
-pub fn ability_hud<R: MemoryReader + ?Sized>(
-    reader: &R,
-    table: LuaTable,
-) -> Option<(usize, Vec<HudEntry>)> {
-    let index = table.field(reader, ABILITY_INDEX)?.whole()?;
-    let timers: Vec<HudEntry> = table
+/// What the HUD `table` shows. `None` once the table no longer looks like an ability HUD.
+pub fn ability_hud<R: MemoryReader + ?Sized>(reader: &R, table: LuaTable) -> Option<AbilityHud> {
+    let ability = usize::try_from(table.field(reader, ABILITY_INDEX)?.whole()?).ok()?;
+    let timers: Vec<f32> = table
         .entries(reader)
         .into_iter()
         .filter_map(|(_, value)| value.table())
         .map(|list| timers(reader, list))
         .find(|found| !found.is_empty())?;
-    Some((usize::try_from(index).ok()?, timers))
+    let selected = table
+        .field(reader, SWITCHED_TO)
+        .and_then(LuaValue::whole)
+        .and_then(|index| usize::try_from(index).ok())
+        .filter(|&index| index < timers.len());
+    Some(AbilityHud {
+        ability,
+        timers,
+        selected,
+    })
 }
 
-/// Each entry of `list`, if every entry has a `Timer`.
-fn timers<R: MemoryReader + ?Sized>(reader: &R, list: LuaTable) -> Vec<HudEntry> {
+/// Each entry's `Timer` in `list`, if every entry has one.
+fn timers<R: MemoryReader + ?Sized>(reader: &R, list: LuaTable) -> Vec<f32> {
     let entries: Vec<LuaValue> = list.items(reader);
     let count = entries.len();
-    let found: Vec<(f32, f32, f32)> = entries
+    let found: Vec<f32> = entries
         .into_iter()
         .filter_map(|entry| {
-            let entry = entry.table()?;
-            let number = |name| entry.field(reader, name).and_then(LuaValue::number);
-            let seconds = number(TIMER).filter(|seconds| seconds.is_finite())?;
-            Some((
-                seconds,
-                number(SCALE).unwrap_or(0.0),
-                number(TOP).unwrap_or(0.0),
-            ))
+            entry
+                .table()?
+                .field(reader, TIMER)
+                .and_then(LuaValue::number)
+                .filter(|seconds| seconds.is_finite())
         })
         .collect();
-    if found.len() != count {
-        return Vec::new();
+    if found.len() == count {
+        found
+    } else {
+        Vec::new()
     }
-    let mut order: Vec<usize> = (0..count).collect();
-    order.sort_by(|&a, &b| {
-        let (_, scale_a, top_a) = found[a];
-        let (_, scale_b, top_b) = found[b];
-        scale_b.total_cmp(&scale_a).then(top_a.total_cmp(&top_b))
-    });
+}
+
+/// The buffs each loaded ability script describes, as the name of each by its place in its
+/// widget's list. A script can describe more buffs than its widget lists, like ones only
+/// for other game modes.
+pub fn ability_buffs<R: MemoryReader + ?Sized>(
+    reader: &R,
+    lua: &LuaState,
+) -> Vec<BTreeMap<usize, String>> {
+    let mut found: Vec<BTreeMap<usize, String>> = lua
+        .scripts(reader)
+        .into_iter()
+        .flat_map(|script| script.locals(reader))
+        .map(|table| buffs(reader, table))
+        .filter(|buffs| !buffs.is_empty())
+        .collect();
+    found.sort();
+    found.dedup();
     found
-        .iter()
-        .enumerate()
-        .map(|(index, &(seconds, _, _))| HudEntry {
-            seconds,
-            rank: order.iter().position(|&at| at == index).unwrap_or(index),
+}
+
+/// `table`'s buffs, if every entry describes one.
+fn buffs<R: MemoryReader + ?Sized>(reader: &R, table: LuaTable) -> BTreeMap<usize, String> {
+    let entries = table.entries(reader);
+    let count = entries.len();
+    let found: BTreeMap<usize, String> = entries
+        .into_iter()
+        .filter_map(|(name, value)| {
+            let buff = value.table()?;
+            buff.field(reader, BUFF_TYPE)?.userdata()?;
+            let id = usize::try_from(buff.field(reader, BUFF_ID)?.whole()?).ok()?;
+            Some((id, name))
         })
-        .collect()
+        .collect();
+    if found.len() == count {
+        found
+    } else {
+        BTreeMap::new()
+    }
 }
