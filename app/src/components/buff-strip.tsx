@@ -42,8 +42,12 @@ const LEAD_PIP_RADIUS = 1.6;
 const PIP_GAP = 3.6;
 /** Extra room between the ability slots and the other buffs, in pitches. */
 const GROUP_GAP = 0.5;
-/** The number warms once this share of the buff is left. */
+/** The number warms once this share of the buff is left, */
 const WARN_SHARE = 0.25;
+/** or, for an ability's buffs, once this many seconds are: long enough to recast. A buff's full
+ * length is only known from seeing it applied, so this also covers ones first seen part way
+ * through. Other buffs, like arcane procs, can be shorter than this. */
+const WARN_SECONDS = 10;
 const INK = "rgb(235 238 240)";
 const WARN = "rgb(240 190 110)";
 const DOWN = "rgb(235 110 95)";
@@ -77,9 +81,12 @@ function remaining(buff: BuffTimer, now: number) {
 /** The number's colour: off-white, warmer when nearly out, red once gone. */
 function colourOf(buff: BuffTimer, now: number) {
   const left = remaining(buff, now);
-  const share =
-    left === null ? 0 : Math.min(1, left / Math.max(buff.total, 0.001));
-  return left === null ? DOWN : share < WARN_SHARE ? WARN : INK;
+  if (left === null) {
+    return DOWN;
+  }
+  const share = Math.min(1, left / Math.max(buff.total, 0.001));
+  const late = buff.slot !== null && left <= WARN_SECONDS;
+  return share < WARN_SHARE || late ? WARN : INK;
 }
 
 /** A dot per buff of one ability, each coloured by its own share left. */
