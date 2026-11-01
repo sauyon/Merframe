@@ -11,7 +11,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Runtime};
 use tracing::debug;
 use wf_mem::MemoryReader;
-use wf_scan::{AbilityTimers, LuaState, LuaTable, StatusEffect, status_effects, status_list};
+use wf_scan::{
+    AbilityTimers, LuaState, LuaTable, StatusEffect, ability_hud, ability_huds, status_effects,
+    status_list,
+};
 
 use super::ticks;
 use crate::overlay::{self, BuffTimer};
@@ -36,9 +39,10 @@ const DRIFT_MS: f64 = 1000.0;
 /// Ability timers live in the HUD, which is rebuilt between missions. Finding it scans the
 /// whole heap for several seconds, so it runs on its own thread, and while the HUD can't be
 /// read it is looked for again only this often, doubling up to [`HUD_SEARCH_MAX`] each time
-/// it isn't found, as in menus without one.
-const HUD_SEARCH_EVERY: Duration = Duration::from_secs(15);
-const HUD_SEARCH_MAX: Duration = Duration::from_secs(120);
+/// it isn't found, as in menus without one. The cap stays short so a mission's HUD is found
+/// soon after it loads, however long the player spent outside one.
+const HUD_SEARCH_EVERY: Duration = Duration::from_secs(10);
+const HUD_SEARCH_MAX: Duration = Duration::from_secs(30);
 /// How often the equipped warframe's abilities are looked up again from the inventory.
 const LOADOUT_EVERY: Duration = Duration::from_secs(5);
 
@@ -108,12 +112,19 @@ pub(crate) async fn buffs_task<R: Runtime>(app: AppHandle<R>, state: Arc<AppStat
         let counts = readings
             .as_ref()
             .map(|by_source| by_source.iter().map(Vec::len).collect::<Vec<_>>());
-        if counts != seen {
-            debug!(wanted, ?counts, "Buffs read");
+        let changed = counts != seen;
+        if changed {
             seen.clone_from(&counts);
         }
         let idle = readings.is_none();
         let readings = merge(readings.unwrap_or_default(), &abilities);
+        if changed {
+            let read: Vec<_> = readings
+                .iter()
+                .map(|r| (r.id.as_str(), r.slot, r.remaining))
+                .collect();
+            debug!(wanted, ?counts, ?read, "Buffs read");
+        }
         tracker.update(&readings, now);
         let timers = timers(&tracker.shown(), unix_ms(), &icons);
         if !same(&timers, &sent) {
@@ -145,7 +156,47 @@ fn buff_sources() -> Vec<Box<dyn BuffSource>> {
     vec![
         Box::new(TraySource::default()),
         Box::new(AbilityTimerSource::default()),
+        Box::new(AbilityHudSource::default()),
     ]
+}
+
+/// HUDs ability scripts draw themselves, like Tribute's quiver of buffs above the weapon.
+/// Each names its ability, so its entries take that ability's slot.
+#[derive(Default)]
+struct AbilityHudSource {
+    huds: Vec<LuaTable>,
+    searched: Option<Instant>,
+    /// A HUD left over from an earlier mission keeps its last values, which never fall.
+    falling: Falling,
+}
+
+impl BuffSource for AbilityHudSource {
+    fn read(&mut self, reader: &Arc<dyn MemoryReader>, lua: &LuaState) -> Vec<Reading> {
+        let reader = reader.as_ref();
+        if self.searched.is_none_or(|at| at.elapsed() >= RECHECK_EVERY) {
+            self.searched = Some(Instant::now());
+            self.huds = ability_huds(reader, lua);
+        }
+        let readings = self
+            .huds
+            .iter()
+            .enumerate()
+            .filter_map(|(hud, &table)| Some((hud, ability_hud(reader, table)?)))
+            .flat_map(|(hud, (ability, timers))| {
+                timers
+                    .into_iter()
+                    .enumerate()
+                    .filter(|&(_, seconds)| seconds > 0.0)
+                    .map(move |(entry, seconds)| Reading {
+                        id: format!("ability{ability}:hud{hud}.{entry}"),
+                        label: String::new(),
+                        slot: u8::try_from(ability + 1).ok(),
+                        remaining: f64::from(seconds),
+                    })
+            })
+            .collect();
+        self.falling.keep(readings)
+    }
 }
 
 /// The HUD's buff tray: effects from mods, arcanes and most abilities, by name.
@@ -171,6 +222,38 @@ struct AbilityTimerSource {
     search: Option<mpsc::Receiver<Option<AbilityTimers>>>,
     /// Searches in a row that found nothing.
     misses: u32,
+    falling: Falling,
+}
+
+/// Keeps only readings whose value has been seen falling. The HUD lists counters under
+/// ability icons the same way as timers, like an augment's stacks, and only timers count down.
+#[derive(Default)]
+struct Falling {
+    last: HashMap<String, f64>,
+    seen: HashSet<String>,
+}
+
+impl Falling {
+    fn keep(&mut self, readings: Vec<Reading>) -> Vec<Reading> {
+        for reading in &readings {
+            if self
+                .last
+                .get(&reading.id)
+                .is_some_and(|&prev| reading.remaining < prev)
+            {
+                self.seen.insert(reading.id.clone());
+            }
+        }
+        self.last = readings
+            .iter()
+            .map(|r| (r.id.clone(), r.remaining))
+            .collect();
+        self.seen.retain(|id| self.last.contains_key(id));
+        readings
+            .into_iter()
+            .filter(|r| self.seen.contains(&r.id))
+            .collect()
+    }
 }
 
 impl AbilityTimerSource {
@@ -227,7 +310,8 @@ impl BuffSource for AbilityTimerSource {
         if read.is_none() {
             self.search(reader);
         }
-        read.unwrap_or_default()
+        let readings = read
+            .unwrap_or_default()
             .into_iter()
             .map(|timer| Reading {
                 id: format!("ability{}:{:x}", timer.ability, timer.key),
@@ -235,7 +319,8 @@ impl BuffSource for AbilityTimerSource {
                 slot: u8::try_from(timer.ability + 1).ok(),
                 remaining: f64::from(timer.remaining),
             })
-            .collect()
+            .collect();
+        self.falling.keep(readings)
     }
 }
 
@@ -502,6 +587,30 @@ impl Tracker {
 #[allow(clippy::float_cmp, reason = "values are copied, never computed")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ability_counters_are_not_timers() {
+        let mut falling = Falling::default();
+        let read = |remaining: [f64; 2]| {
+            vec![
+                Reading {
+                    slot: Some(2),
+                    ..r("ability1:a", remaining[0])
+                },
+                Reading {
+                    slot: Some(4),
+                    ..r("ability3:0", remaining[1])
+                },
+            ]
+        };
+        assert!(falling.keep(read([120.0, 6.0])).is_empty());
+        let kept = falling.keep(read([119.9, 7.0]));
+        assert_eq!(
+            kept.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["ability1:a"]
+        );
+        assert_eq!(falling.keep(read([119.8, 7.0])).len(), 1);
+    }
 
     fn r(id: &str, remaining: f64) -> Reading {
         Reading {

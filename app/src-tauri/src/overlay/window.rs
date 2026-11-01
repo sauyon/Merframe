@@ -173,6 +173,7 @@ pub(super) fn reveal<R: Runtime>(app: &AppHandle<R>, kind: Kind) {
         debug!(label = kind.label(), "No overlay window to show");
         return;
     };
+    debug!(label = kind.label(), "Overlay shown");
     #[cfg(windows)]
     if let Err(error) = no_activate::show_on_top(&window) {
         warn!(label = kind.label(), %error, "Overlay show failed");
