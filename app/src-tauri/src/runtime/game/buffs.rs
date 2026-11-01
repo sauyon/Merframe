@@ -192,6 +192,7 @@ impl BuffSource for AbilityHudSource {
                         label: String::new(),
                         slot: u8::try_from(ability + 1).ok(),
                         rank: u8::try_from(entry.rank).ok(),
+                        total: None,
                         remaining: f64::from(entry.seconds),
                     })
             })
@@ -319,6 +320,7 @@ impl BuffSource for AbilityTimerSource {
                 label: String::new(),
                 slot: u8::try_from(timer.ability + 1).ok(),
                 rank: None,
+                total: None,
                 remaining: f64::from(timer.remaining),
             })
             .collect();
@@ -449,6 +451,8 @@ struct Reading {
     slot: Option<u8>,
     /// Where the ability's own HUD draws it, 0 being the one it shows largest.
     rank: Option<u8>,
+    /// The buff's full length when the game says; otherwise learned from what is seen.
+    total: Option<f64>,
     remaining: f64,
 }
 
@@ -481,6 +485,7 @@ impl Ticking {
                 label: label(&e.name_tag),
                 slot: None,
                 rank: None,
+                total: (e.initial_data >= e.data).then_some(f64::from(e.initial_data)),
                 remaining: f64::from(e.data),
             })
             .collect()
@@ -553,11 +558,11 @@ impl Tracker {
                     let refreshed = shown
                         .remaining
                         .is_none_or(|old| reading.remaining > old + REFRESH_JUMP);
-                    shown.total = if refreshed {
+                    shown.total = reading.total.unwrap_or(if refreshed {
                         reading.remaining
                     } else {
                         shown.total.max(reading.remaining)
-                    };
+                    });
                     shown.remaining = Some(reading.remaining);
                     shown.label.clone_from(&reading.label);
                     shown.slot = reading.slot;
@@ -571,7 +576,7 @@ impl Tracker {
                         slot: reading.slot,
                         rank: reading.rank,
                         remaining: Some(reading.remaining),
-                        total: reading.remaining,
+                        total: reading.total.unwrap_or(reading.remaining),
                     },
                     gone_at: None,
                 }),
@@ -628,6 +633,7 @@ mod tests {
             label: id.into(),
             slot: None,
             rank: None,
+            total: None,
             remaining,
         }
     }
@@ -810,6 +816,7 @@ mod tests {
             label: String::new(),
             slot: Some(2),
             rank: None,
+            total: None,
             remaining,
         };
         let tray = vec![
