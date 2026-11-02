@@ -15,7 +15,7 @@ use tracing::debug;
 use wf_mem::MemoryReader;
 use wf_scan::{
     AbilityTimers, LuaState, LuaTable, StatusEffect, ability_buffs, ability_hud, ability_huds,
-    status_effects, status_list,
+    status_effects, status_list, switch_index, switched_to,
 };
 
 use super::ticks;
@@ -204,6 +204,8 @@ fn buff_sources() -> Vec<Box<dyn BuffSource>> {
 #[derive(Default)]
 struct AbilityHudSource {
     huds: Vec<LuaTable>,
+    /// Where each HUD's script keeps which entry the player has switched to.
+    switches: HashMap<LuaTable, String>,
     /// The buffs ability scripts describe, by their place in their HUD's list.
     buffs: Vec<BTreeMap<usize, String>>,
     searched: Option<Instant>,
@@ -222,6 +224,11 @@ impl BuffSource for AbilityHudSource {
             self.searched = Some(Instant::now());
             self.huds = ability_huds(reader, lua);
             self.buffs = ability_buffs(reader, lua);
+            self.switches = self
+                .huds
+                .iter()
+                .filter_map(|&table| Some((table, switch_index(reader, lua, table)?)))
+                .collect();
             self.last.retain(|table, _| self.huds.contains(table));
             self.longest.retain(|table, _| self.huds.contains(table));
         }
@@ -245,6 +252,10 @@ impl BuffSource for AbilityHudSource {
                 continue;
             }
             let count = shown.timers.len();
+            let selected = self
+                .switches
+                .get(&table)
+                .and_then(|name| switched_to(reader, lua, name, count));
             let names = self
                 .buffs
                 .iter()
@@ -254,8 +265,7 @@ impl BuffSource for AbilityHudSource {
                     id: format!("ability{}:hud{hud}.{index}", shown.ability),
                     label: String::new(),
                     slot: u8::try_from(shown.ability + 1).ok(),
-                    rank: shown
-                        .selected
+                    rank: selected
                         .and_then(|selected| u8::try_from((index + count - selected) % count).ok()),
                     buff: names.and_then(|names| names.get(&index)).cloned(),
                     icon: None,

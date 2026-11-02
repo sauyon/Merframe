@@ -1,10 +1,14 @@
 //! Custom ability HUDs: widgets an ability's Lua script draws for buffs it keeps up, like
 //! Tribute's quiver of buffs above the weapon. Such a widget names the suit ability it
-//! belongs to, keeps a list of entries each with the seconds it has left, and which entry
-//! the player has switched to; that shape is all this looks for, not any one ability.
+//! belongs to and keeps a list of entries each with the seconds it has left; that shape is
+//! all this looks for, not any one ability.
 //!
 //! The ability scripts describe their buffs too: a table per buff with a `uid`, its place in
 //! the widget's list, and the HUD buff type it shows as, keyed by the buff's name.
+//!
+//! The script drives its widget through functions it shares with every script, named for the
+//! ability (`FAIRY_SetActiveSoul`), and keeps which entry the player has switched to in a
+//! shared index under the same name (`fairySoulIdx`, from 0).
 
 use std::collections::BTreeMap;
 
@@ -13,7 +17,8 @@ use wf_mem::MemoryReader;
 use crate::lua::{LuaState, LuaTable, LuaValue};
 
 const ABILITY_INDEX: &str = "mPowerSuitAbilityIndex";
-const SWITCHED_TO: &str = "mAbilitySwitchProp";
+/// Ends the name of a shared index.
+const INDEX: &str = "Idx";
 const TIMER: &str = "Timer";
 const BUFF_ID: &str = "uid";
 const BUFF_TYPE: &str = "abilityHudBuffType";
@@ -25,9 +30,6 @@ pub struct AbilityHud {
     pub ability: usize,
     /// Seconds left on each entry, 0 for ones not running.
     pub timers: Vec<f32>,
-    /// The entry the player has switched to, which the widget shows largest and the next
-    /// cast applies.
-    pub selected: Option<usize>,
 }
 
 /// The scripts drawing ability HUDs, as their tables.
@@ -48,16 +50,46 @@ pub fn ability_hud<R: MemoryReader + ?Sized>(reader: &R, table: LuaTable) -> Opt
         .filter_map(|(_, value)| value.table())
         .map(|list| timers(reader, list))
         .find(|found| !found.is_empty())?;
-    let selected = table
-        .field(reader, SWITCHED_TO)
-        .and_then(LuaValue::whole)
-        .and_then(|index| usize::try_from(index).ok())
-        .filter(|&index| index < timers.len());
-    Some(AbilityHud {
-        ability,
-        timers,
-        selected,
-    })
+    Some(AbilityHud { ability, timers })
+}
+
+/// The name of the shared index holding which entry of the HUD `table` the player has
+/// switched to: the one named like the shared functions that drive the HUD.
+pub fn switch_index<R: MemoryReader + ?Sized>(
+    reader: &R,
+    lua: &LuaState,
+    table: LuaTable,
+) -> Option<String> {
+    let entries = lua.shared(reader)?.entries(reader);
+    let names: Vec<String> = entries
+        .iter()
+        .filter(|(_, value)| {
+            value
+                .clone()
+                .function()
+                .is_some_and(|function| function.upvalues(reader).contains(&LuaValue::Table(table)))
+        })
+        .filter_map(|(key, _)| Some(key.split_once('_')?.0.to_lowercase()))
+        .collect();
+    entries
+        .into_iter()
+        .filter(|(key, value)| key.ends_with(INDEX) && matches!(value, LuaValue::Number(_)))
+        .map(|(key, _)| key)
+        .find(|key| {
+            let key = key.to_lowercase();
+            names.iter().any(|name| key.starts_with(name.as_str()))
+        })
+}
+
+/// The entry, of `count`, the shared index `name` says the player has switched to.
+pub fn switched_to<R: MemoryReader + ?Sized>(
+    reader: &R,
+    lua: &LuaState,
+    name: &str,
+    count: usize,
+) -> Option<usize> {
+    let index = lua.shared(reader)?.field(reader, name)?.whole()?;
+    usize::try_from(index).ok().filter(|&index| index < count)
 }
 
 /// Each entry's `Timer` in `list`, if every entry has one.
