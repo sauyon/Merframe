@@ -51,6 +51,7 @@ tauri-plugin-dialog = "=2.8.1"
 tauri-plugin-notification = "=2.5.1"
 tauri-plugin-opener = "=2.7.0"
 tauri-plugin-process = "=2.4.0"
+tauri-plugin-single-instance = "=2.5.4"
 tauri-plugin-store = "=2.5.0"
 # Releases use raw MSI/EXE/AppImage files; legacy ZIP updates add an unused parser.
 tauri-plugin-updater = { version = "=2.13.1", default-features = false, features = ["system-proxy"] }
