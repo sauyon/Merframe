@@ -33,6 +33,9 @@ const SEARCH_EVERY: Duration = Duration::from_secs(1);
 const RECHECK_EVERY: Duration = Duration::from_secs(5);
 /// Seconds an expired buff stays on the strip, so the drop is noticed.
 const LINGER: f64 = 3.0;
+/// With no timer counting down for this long the game's clock has stopped: the mission has
+/// ended, leaving its timers frozen in memory, or the game is paused. The strip clears.
+const STOPPED: Duration = Duration::from_secs(3);
 /// Remaining time jumping up by more than this means the buff was reapplied.
 const REFRESH_JUMP: f64 = 0.5;
 /// The strip counts down on its own; only resend when the end time moved more than this. The
@@ -56,6 +59,7 @@ pub(crate) async fn buffs_task<R: Runtime>(app: AppHandle<R>, state: Arc<AppStat
     let mut game: Option<Attached> = None;
     let mut sources = buff_sources();
     let mut tracker = Tracker::new(LINGER);
+    let mut clock = Clock::default();
     let mut sent: Vec<BuffTimer> = Vec::new();
     let started = Instant::now();
     let mut seen: Option<Vec<usize>> = None;
@@ -124,6 +128,9 @@ pub(crate) async fn buffs_task<R: Runtime>(app: AppHandle<R>, state: Arc<AppStat
         }
         let idle = readings.is_none();
         let mut readings = merge(readings.unwrap_or_default(), &abilities);
+        if !clock.running(&readings, Instant::now()) {
+            readings.clear();
+        }
         add_hud_icons(&mut readings, &state, &abilities, &icons, &mut hud_icons).await;
         if changed {
             let read: Vec<_> = readings
@@ -302,6 +309,31 @@ struct AbilityTimerSource {
     /// Searches in a row that found nothing.
     misses: u32,
     falling: Falling,
+}
+
+/// Whether the game's clock is running: some timer has counted down within [`STOPPED`].
+#[derive(Default)]
+struct Clock {
+    last: HashMap<String, f64>,
+    fell: Option<Instant>,
+}
+
+impl Clock {
+    fn running(&mut self, readings: &[Reading], now: Instant) -> bool {
+        if readings.iter().any(|reading| {
+            self.last
+                .get(&reading.id)
+                .is_some_and(|&was| reading.remaining < was)
+        }) {
+            self.fell = Some(now);
+        }
+        self.last = readings
+            .iter()
+            .map(|reading| (reading.id.clone(), reading.remaining))
+            .collect();
+        self.fell
+            .is_some_and(|at| now.saturating_duration_since(at) < STOPPED)
+    }
 }
 
 /// Keeps only readings whose value has been seen falling. The HUD lists counters under
@@ -801,6 +833,18 @@ mod tests {
         assert_eq!(s[0].remaining, None);
         t.update(&[r("b", 1.0)], 4.0);
         assert_eq!(t.shown().len(), 1);
+    }
+
+    #[test]
+    fn frozen_timers_stop_the_clock() {
+        let mut clock = Clock::default();
+        let start = Instant::now();
+        let at = |seconds: f32| start + Duration::from_secs_f32(seconds);
+        assert!(!clock.running(&[r("a", 10.0)], at(0.0)));
+        assert!(clock.running(&[r("a", 9.0)], at(1.0)));
+        assert!(clock.running(&[r("a", 9.0)], at(3.5)));
+        assert!(!clock.running(&[r("a", 9.0)], at(4.5)));
+        assert!(clock.running(&[r("a", 8.0)], at(5.0)));
     }
 
     #[test]
