@@ -1,6 +1,9 @@
+use std::time::Duration;
+
 use wf_mem::MemoryReader;
 
 use crate::lua::{LuaState, LuaTable, LuaValue};
+use crate::watch::Due;
 
 const HUD_SCRIPT: &str = "OnProfileSaved";
 const LIST_PREFIX: &str = "mPrefix";
@@ -15,6 +18,11 @@ const INITIAL_DATA: &str = "mInitialBuffData";
 const IS_DEBUFF: &str = "mIsDebuff";
 const PAUSED: &str = "mEffectIsPaused";
 const ID: &str = "Id";
+/// The tray is rebuilt between missions; while it reads empty, look it up again this often.
+const SEARCH_EVERY: Duration = Duration::from_secs(1);
+/// The old tray can linger in memory with a few frozen entries, so it never reads empty;
+/// even while it reads, look it up again this often.
+const RECHECK_EVERY: Duration = Duration::from_secs(5);
 
 /// `mBuffType`s of effects whose data is seconds remaining: 1 for an ability like Speed, 3
 /// for a timed stat bonus like an arcane's or Shock's augment. Others hold counts or values,
@@ -83,4 +91,36 @@ pub fn status_effects<R: MemoryReader + ?Sized>(reader: &R, list: LuaTable) -> V
         .into_iter()
         .filter_map(|element| effect(reader, element))
         .collect()
+}
+
+/// The local player's buff tray, kept track of from one read to the next.
+#[derive(Debug, Default)]
+pub struct BuffTray {
+    list: Option<LuaTable>,
+    searched: Due,
+}
+
+impl BuffTray {
+    /// The effects in the tray now, looking it up again when it is due.
+    pub fn read<R: MemoryReader + ?Sized>(
+        &mut self,
+        reader: &R,
+        lua: &LuaState,
+    ) -> Vec<StatusEffect> {
+        let mut effects = self
+            .list
+            .map_or_default(|list| status_effects(reader, list));
+        let every = if effects.is_empty() {
+            SEARCH_EVERY
+        } else {
+            RECHECK_EVERY
+        };
+        if self.searched.take(every) {
+            self.list = status_list(reader, lua);
+            effects = self
+                .list
+                .map_or_default(|list| status_effects(reader, list));
+        }
+        effects
+    }
 }

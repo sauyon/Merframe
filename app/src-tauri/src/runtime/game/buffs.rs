@@ -7,16 +7,14 @@
 mod hud_icons;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tauri::{AppHandle, Runtime};
 use tracing::debug;
 use wf_mem::MemoryReader;
 use wf_scan::{
-    AbilityLabel, AbilityTimers, DotsLayout, HudTables, LuaState, LuaTable, StatusEffect,
-    ability_dots, ability_hud, ability_huds, hud_hidden, in_gameplay, menu_open, status_effects,
-    status_list, switch_index, switched_to,
+    AbilityHuds, AbilityLabel, BuffTray, DotsLayout, HudTimers, LuaState, Screens, StatusEffect,
 };
 
 use super::ticks;
@@ -28,11 +26,6 @@ use crate::state::{AppState, lock, read};
 
 const BUFF_TICK: Duration = Duration::from_millis(100);
 const IDLE_TICK: Duration = Duration::from_secs(2);
-/// The tray is rebuilt between missions; while it reads empty, look it up again this often.
-const SEARCH_EVERY: Duration = Duration::from_secs(1);
-/// The old tray can linger in memory with a few frozen entries, so it never reads empty;
-/// even while it reads, look it up again this often.
-const RECHECK_EVERY: Duration = Duration::from_secs(5);
 /// Seconds an expired buff stays on the strip, so the drop is noticed.
 const LINGER: f64 = 3.0;
 /// Remaining time jumping up by more than this means the buff was reapplied.
@@ -40,19 +33,8 @@ const REFRESH_JUMP: f64 = 0.5;
 /// The strip counts down on its own; only resend when the end time moved more than this. The
 /// estimate jitters by a few hundred ms between polls.
 const DRIFT_MS: f64 = 1000.0;
-/// Ability timers live in the HUD, which is rebuilt between missions. Finding it scans the
-/// whole heap for several seconds, so it runs on its own thread, and while the HUD can't be
-/// read it is looked for again only this often, doubling up to [`HUD_SEARCH_MAX`] each time
-/// it isn't found, as in menus without one. The cap stays short so a mission's HUD is found
-/// soon after it loads, however long the player spent outside one.
-const HUD_SEARCH_EVERY: Duration = Duration::from_secs(10);
-const HUD_SEARCH_MAX: Duration = Duration::from_secs(30);
 /// How often the equipped warframe's abilities are looked up again from the inventory.
 const LOADOUT_EVERY: Duration = Duration::from_secs(5);
-/// An ability HUD whose timers have not moved for this long is left over from an earlier
-/// mission, or the game is paused.
-const HUD_STALE: Duration = Duration::from_secs(30);
-
 pub(crate) async fn buffs_task<R: Runtime>(app: AppHandle<R>, state: Arc<AppState>) {
     let mut tick = ticks(BUFF_TICK);
     let mut game: Option<Attached> = None;
@@ -81,7 +63,7 @@ pub(crate) async fn buffs_task<R: Runtime>(app: AppHandle<R>, state: Arc<AppStat
             let attempt = blocking("read buffs", move || {
                 let attached = reattach(&owned, cached)?;
                 let (readings, playing) = read_sources(&attached, &mut moved, &mut found);
-                let dots = ability_dots(attached.reader.as_ref(), &attached.lua, &mut found.hud);
+                let dots = found.dots(attached.reader.as_ref(), &attached.lua);
                 let using = moved.iter().find_map(|source| source.abilities());
                 // A source keeps the vitals it last read, which go stale once it stops being read.
                 let shown = moved
@@ -312,71 +294,28 @@ fn buff_sources() -> Vec<Box<dyn BuffSource>> {
 /// not running too, so the slot shows all of the ability's buffs.
 #[derive(Default)]
 struct AbilityHudSource {
-    /// Each HUD with the buffs its script describes, by their place in its list.
-    huds: Vec<(LuaTable, BTreeMap<usize, String>)>,
-    /// Where each HUD's script keeps which entry the player has switched to.
-    switches: HashMap<LuaTable, String>,
-    searched: Option<Instant>,
-    /// Each HUD's timers when last read, and when one of them last fell. A HUD left over from
-    /// an earlier mission keeps its last values, which never fall.
-    last: HashMap<LuaTable, (Vec<f32>, Option<Instant>)>,
-    /// The most seconds each HUD has shown on an entry: what the game sets an entry to when it
-    /// is cast, so its buffs' full length.
-    longest: HashMap<LuaTable, f32>,
+    huds: AbilityHuds,
 }
 
 impl BuffSource for AbilityHudSource {
     fn read(&mut self, reader: &Arc<dyn MemoryReader>, lua: &LuaState) -> Vec<Reading> {
-        let reader = reader.as_ref();
-        if self.searched.is_none_or(|at| at.elapsed() >= RECHECK_EVERY) {
-            self.searched = Some(Instant::now());
-            self.huds = ability_huds(reader, lua);
-            self.switches = self
-                .huds
-                .iter()
-                .filter_map(|&(table, _)| Some((table, switch_index(reader, lua, table)?)))
-                .collect();
-            let kept = |table: &LuaTable| self.huds.iter().any(|(hud, _)| hud == table);
-            self.last.retain(|table, _| kept(table));
-            self.longest.retain(|table, _| kept(table));
-        }
         let mut readings = Vec::new();
-        for (hud, (table, names)) in self.huds.iter().enumerate() {
-            let table = *table;
-            let Some(shown) = ability_hud(reader, table) else {
-                continue;
-            };
-            let (last, moved_at) = self.last.entry(table).or_default();
-            if last.len() == shown.timers.len()
-                && last.iter().zip(&shown.timers).any(|(was, now)| now < was)
-            {
-                *moved_at = Some(Instant::now());
-            }
-            last.clone_from(&shown.timers);
-            let all_down = shown.timers.iter().all(|&seconds| seconds <= 0.0);
-            let live = moved_at.is_some_and(|at| all_down || at.elapsed() < HUD_STALE);
-            let longest = self.longest.entry(table).or_default();
-            *longest = shown.timers.iter().copied().fold(*longest, f32::max);
-            if !live {
-                continue;
-            }
-            let count = shown.timers.len();
-            let selected = self
-                .switches
-                .get(&table)
-                .and_then(|name| switched_to(reader, lua, name, count));
-            readings.extend(shown.timers.iter().enumerate().map(|(index, &seconds)| {
+        for hud in self.huds.read(reader.as_ref(), lua) {
+            let count = hud.timers.len();
+            readings.extend(hud.timers.iter().enumerate().map(|(index, &seconds)| {
                 Reading {
-                    id: format!("ability{}:hud{hud}.{index}", shown.ability),
-                    label: names
+                    id: format!("ability{}:hud{}.{index}", hud.ability, hud.index),
+                    label: hud
+                        .names
                         .get(&index)
                         .map_or_else(String::new, |name| title(name)),
-                    slot: u8::try_from(shown.ability + 1).ok(),
-                    rank: selected
+                    slot: u8::try_from(hud.ability + 1).ok(),
+                    rank: hud
+                        .selected
                         .and_then(|selected| u8::try_from((index + count - selected) % count).ok()),
-                    buff: names.get(&index).cloned(),
+                    buff: hud.names.get(&index).cloned(),
                     icon: None,
-                    total: Some(f64::from(*longest)),
+                    total: Some(f64::from(hud.longest)),
                     remaining: f64::from(seconds.max(0.0)),
                 }
             }));
@@ -388,7 +327,7 @@ impl BuffSource for AbilityHudSource {
 /// The HUD's buff tray: effects from mods, arcanes and most abilities, by name.
 #[derive(Default)]
 struct TraySource {
-    tray: Tray,
+    tray: BuffTray,
     ticking: Ticking,
 }
 
@@ -405,11 +344,9 @@ impl BuffSource for TraySource {
 /// game keeps on the abilities themselves, like Omamori's, take their ability's slot too.
 #[derive(Default)]
 struct AbilityTimerSource {
-    timers: Option<AbilityTimers>,
-    searched: Option<Instant>,
-    search: Option<mpsc::Receiver<Option<AbilityTimers>>>,
-    /// Searches in a row that found nothing.
-    misses: u32,
+    watch: HudTimers,
+    /// Whether the HUD was found when last read, to log when that changes.
+    located: bool,
     falling: Falling,
     /// The suit's abilities as the HUD last named them.
     abilities: Option<Vec<String>>,
@@ -448,72 +385,17 @@ impl Falling {
     }
 }
 
-impl AbilityTimerSource {
-    fn search_every(&self) -> Duration {
-        HUD_SEARCH_EVERY
-            .saturating_mul(1 << self.misses.min(3))
-            .min(HUD_SEARCH_MAX)
-    }
-
-    /// Starts looking for the HUD in the background, unless a search is running or one ran
-    /// too recently.
-    fn search(&mut self, reader: &Arc<dyn MemoryReader>) {
-        if self.search.is_some()
-            || self
-                .searched
-                .is_some_and(|at| at.elapsed() < self.search_every())
-        {
-            return;
-        }
-        self.searched = Some(Instant::now());
-        let (found, search) = mpsc::channel();
-        let reader = Arc::clone(reader);
-        let spawned = std::thread::Builder::new()
-            .name("locate ability timers".into())
-            .spawn(move || {
-                let located = AbilityTimers::locate(reader.as_ref()).unwrap_or_else(|error| {
-                    debug!(%error, "Ability timers not located");
-                    None
-                });
-                debug!(?located, "Ability timers searched for");
-                let _ = found.send(located);
-            });
-        match spawned {
-            Ok(_) => self.search = Some(search),
-            Err(error) => debug!(%error, "Ability timer search not started"),
-        }
-    }
-}
-
 impl BuffSource for AbilityTimerSource {
     fn read(&mut self, reader: &Arc<dyn MemoryReader>, _lua: &LuaState) -> Vec<Reading> {
-        if let Some(search) = &self.search {
-            match search.try_recv() {
-                Ok(found) => {
-                    self.misses = if found.is_some() { 0 } else { self.misses + 1 };
-                    self.timers = found;
-                    self.search = None;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => self.search = None,
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
+        let read = self.watch.read(reader);
+        if self.watch.located() != self.located {
+            self.located = self.watch.located();
+            debug!(located = self.located, "Ability timers searched for");
         }
-        let read = self.timers.and_then(|timers| timers.read(reader.as_ref()));
-        let cooldowns = self
-            .timers
-            .and_then(|timers| timers.cooldowns(reader.as_ref()))
-            .unwrap_or_default();
-        self.abilities = self
-            .timers
-            .and_then(|timers| timers.abilities(reader.as_ref()));
-        self.vitals = self
-            .timers
-            .and_then(|timers| timers.vitals(reader.as_ref()));
-        if read.is_none() {
-            self.search(reader);
-        }
+        self.abilities = read.abilities;
+        self.vitals = read.vitals;
         let readings = read
-            .unwrap_or_default()
+            .timers
             .into_iter()
             .map(|timer| Reading {
                 id: format!("ability{}:{:x}", timer.ability, timer.key),
@@ -527,13 +409,9 @@ impl BuffSource for AbilityTimerSource {
             })
             .collect();
         let mut readings = first_ending(self.falling.keep(readings));
-        let labels = self
-            .timers
-            .and_then(|timers| timers.labels(reader.as_ref()))
-            .unwrap_or_default();
-        readings.extend(from_labels(&readings, labels));
+        readings.extend(from_labels(&readings, read.labels));
         // A cooldown always counts down, and is the ability's own, apart from its casts'.
-        readings.extend(cooldowns.into_iter().map(|cooldown| Reading {
+        readings.extend(read.cooldowns.into_iter().map(|cooldown| Reading {
             id: format!("ability{}:cooldown", cooldown.ability),
             label: String::new(),
             slot: u8::try_from(cooldown.ability + 1).ok(),
@@ -619,34 +497,6 @@ fn merge(by_source: Vec<Vec<Reading>>, abilities: &[String]) -> Vec<Reading> {
         .collect();
     readings.retain(|r| r.id.starts_with("ability") || r.slot.is_none_or(|s| !timed.contains(&s)));
     readings
-}
-
-/// Where the tray lives in the Lua state, and when it was last looked up.
-#[derive(Default, Clone, Copy)]
-struct Tray {
-    list: Option<LuaTable>,
-    searched: Option<Instant>,
-}
-
-impl Tray {
-    fn read(&mut self, reader: &dyn MemoryReader, lua: &LuaState) -> Vec<StatusEffect> {
-        let mut effects = self
-            .list
-            .map_or_default(|list| status_effects(reader, list));
-        let every = if effects.is_empty() {
-            SEARCH_EVERY
-        } else {
-            RECHECK_EVERY
-        };
-        if self.searched.is_none_or(|at| at.elapsed() >= every) {
-            self.searched = Some(Instant::now());
-            self.list = status_list(reader, lua);
-            effects = self
-                .list
-                .map_or_default(|list| status_effects(reader, list));
-        }
-        effects
-    }
 }
 
 /// What the strip shows of each buff. Every one says what it is, so none shows as a bare
@@ -736,15 +586,6 @@ fn instance_of(id: &str) -> &str {
     id.rsplit_once('#').map_or(id, |(tag, _)| tag)
 }
 
-/// Where the scripts saying which screen is up were last found.
-#[derive(Default)]
-struct Screens {
-    chat: Option<LuaTable>,
-    squad: Option<LuaTable>,
-    /// The HUD, for where it draws the ability dots.
-    hud: HudTables,
-}
-
 fn layout_of(dots: DotsLayout) -> BuffLayout {
     BuffLayout {
         stage_width: dots.stage_width,
@@ -763,10 +604,7 @@ fn read_sources(
     sources: &mut [Box<dyn BuffSource>],
     screens: &mut Screens,
 ) -> (Vec<Vec<Reading>>, bool) {
-    let reader = attached.reader.as_ref();
-    let playing = in_gameplay(reader, &attached.lua, &mut screens.chat) != Some(false)
-        && menu_open(reader, &attached.lua, &mut screens.squad) != Some(true)
-        && hud_hidden(reader, &attached.lua) != Some(true);
+    let playing = screens.playing(attached.reader.as_ref(), &attached.lua);
     let readings = sources
         .iter_mut()
         .map(|source| {

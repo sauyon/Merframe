@@ -14,11 +14,13 @@
 //! script apart from the ability script describing their buffs, which then shares a table of
 //! buffs under that name too (`fairySoulBuffs`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, Instant};
 
 use wf_mem::MemoryReader;
 
 use crate::lua::{LuaState, LuaTable, LuaValue};
+use crate::watch::Due;
 
 const ABILITY_INDEX: &str = "mPowerSuitAbilityIndex";
 /// Ends the name of a shared index.
@@ -28,6 +30,11 @@ const BUFFS: &str = "Buffs";
 const TIMER: &str = "Timer";
 const BUFF_ID: &str = "uid";
 const BUFF_TYPE: &str = "abilityHudBuffType";
+/// How often [`AbilityHuds`] looks for the HUDs again, as abilities draw new ones.
+const SEARCH_EVERY: Duration = Duration::from_secs(5);
+/// A HUD whose timers have not fallen for this long is left over from an earlier mission, or
+/// the game is paused.
+const STALE: Duration = Duration::from_secs(30);
 
 /// What an ability HUD shows now.
 #[derive(Debug, Clone, PartialEq)]
@@ -148,6 +155,96 @@ pub fn switched_to<R: MemoryReader + ?Sized>(
 ) -> Option<usize> {
     let index = lua.shared(reader)?.field(reader, name)?.whole()?;
     usize::try_from(index).ok().filter(|&index| index < count)
+}
+
+/// The ability HUDs whose entries are buffs, kept track of from one read to the next.
+#[derive(Debug, Default)]
+pub struct AbilityHuds {
+    /// Each HUD with the buffs its script describes, by their place in its list.
+    huds: Vec<(LuaTable, BTreeMap<usize, String>)>,
+    /// Where each HUD's script keeps which entry the player has switched to.
+    switches: HashMap<LuaTable, String>,
+    searched: Due,
+    /// Each HUD's timers when last read, and when one of them last fell. A HUD left over from
+    /// an earlier mission keeps its last values, which never fall.
+    last: HashMap<LuaTable, (Vec<f32>, Option<Instant>)>,
+    /// The most seconds each HUD has shown on an entry.
+    longest: HashMap<LuaTable, f32>,
+}
+
+/// What an ability HUD of [`AbilityHuds`] shows now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShownHud<'a> {
+    /// Its place among the HUDs the last search found.
+    pub index: usize,
+    /// The suit ability, from 0, it belongs to.
+    pub ability: usize,
+    /// Seconds left on each entry, 0 for ones not running.
+    pub timers: Vec<f32>,
+    /// The buff at each place in its list.
+    pub names: &'a BTreeMap<usize, String>,
+    /// The entry the player has switched to.
+    pub selected: Option<usize>,
+    /// The most seconds the HUD has shown on an entry: what the game sets an entry to when it
+    /// is cast, so its buffs' full length.
+    pub longest: f32,
+}
+
+impl AbilityHuds {
+    /// The HUDs live now, looking them up again when it is due. A HUD is live once one of its
+    /// timers has been seen falling, while they keep falling or all have run out.
+    pub fn read<R: MemoryReader + ?Sized>(
+        &mut self,
+        reader: &R,
+        lua: &LuaState,
+    ) -> Vec<ShownHud<'_>> {
+        if self.searched.take(SEARCH_EVERY) {
+            self.huds = ability_huds(reader, lua);
+            self.switches = self
+                .huds
+                .iter()
+                .filter_map(|&(table, _)| Some((table, switch_index(reader, lua, table)?)))
+                .collect();
+            let huds = &self.huds;
+            let kept = |table: &LuaTable| huds.iter().any(|(hud, _)| hud == table);
+            self.last.retain(|table, _| kept(table));
+            self.longest.retain(|table, _| kept(table));
+        }
+        let mut shown = Vec::new();
+        for (index, (table, names)) in self.huds.iter().enumerate() {
+            let table = *table;
+            let Some(hud) = ability_hud(reader, table) else {
+                continue;
+            };
+            let (last, fell_at) = self.last.entry(table).or_default();
+            if last.len() == hud.timers.len()
+                && last.iter().zip(&hud.timers).any(|(was, now)| now < was)
+            {
+                *fell_at = Some(Instant::now());
+            }
+            last.clone_from(&hud.timers);
+            let all_down = hud.timers.iter().all(|&seconds| seconds <= 0.0);
+            let live = fell_at.is_some_and(|at| all_down || at.elapsed() < STALE);
+            let longest = self.longest.entry(table).or_default();
+            *longest = hud.timers.iter().copied().fold(*longest, f32::max);
+            if !live {
+                continue;
+            }
+            let selected = self
+                .switches
+                .get(&table)
+                .and_then(|name| switched_to(reader, lua, name, hud.timers.len()));
+            shown.push(ShownHud {
+                index,
+                ability: hud.ability,
+                timers: hud.timers,
+                names,
+                selected,
+                longest: *longest,
+            });
+        }
+        shown
+    }
 }
 
 /// Each entry's `Timer` in `list`, if every entry has one.

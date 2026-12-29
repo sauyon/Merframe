@@ -23,8 +23,9 @@ import type {
 // No number shows away from its ability's dot without saying what it counts: where there's no
 // icon, its in-game name follows the seconds, small but whole, like the operator's Focus.
 //
-// Everything stays below the crosshair, as the game keeps its own fixed reticle parts: clear of
-// the reticle's spread, which the app can't read, and of world markers, which sit above it. It
+// Everything but trays stays below the crosshair, as the game keeps its own fixed reticle parts:
+// clear of the reticle's spread, which the app can't read, and of world markers, which sit
+// above it. Trays sit beside the crosshair instead, well out from it, so they read as its. It
 // is drawn soft, with a slight blur and glow, to sit with the HUD's filtered textures.
 //
 // The window is sized to the screen height alone, so 1 unit is 1 px at 1080p whatever the
@@ -35,12 +36,17 @@ import type {
 // dots' distance from it grows with the scale as well as their size.
 //
 // An ability keeping up several buffs at once, like Tribute, gets a tray on its own side of the
-// dots, out past the meters: a row per running buff, its icon and seconds, each coloured by its
-// own time left so a lapsing buff is never hidden. The rows keep their places, in the order the
-// ability's widget cycles through them; the buff the player has switched to is marked larger,
-// lit and ticked on the side facing the dots, and is the one the ring shows, so cycling in game
-// moves the mark, not the rows. Without such a widget the mark is the buff that ends first. A
-// tray on the right puts the urgent other buff under it.
+// crosshair, centred on the crosshair's height and out past every crosshair the game draws
+// there: a row per buff the ability keeps, its icon and seconds, each coloured by its own time
+// left so a lapsing buff is never hidden. The tray stays up while the game shows the ability's
+// widget, with buffs not running set back, so the player always sees what each would give and
+// which one is marked; those rows carry no seconds. Its icons are drawn large enough to tell
+// apart at a glance and grow with the strip's size setting as far as the room beside the
+// crosshair allows. The rows keep their places, in the order the ability's widget cycles
+// through them; the buff the player has switched to is marked larger, lit and ticked on the
+// side facing the dots, and is the one the ring shows, so cycling in game moves the mark, not
+// the rows. Without such a widget the mark is the buff that ends first. A second tray on one
+// side stacks under the first. The last tray on the right puts the urgent other buff under it.
 const SIZE = 440;
 const CENTRE = SIZE / 2;
 /** Ability slots in the strip. */
@@ -87,24 +93,37 @@ const TEXT_SCALE: Record<TextSize, number> = {
   medium: 1.125,
   large: 1.25,
 };
-/** The tray of an ability's several buffs: its icons' column this far either side of the
- * middle, clear of the meters' ends; rows from just above the dots' line down. */
-const TRAY_OUT = 56;
-/** A second tray on the same side, this much further out. */
-const TRAY_STEP = 46;
+/** The tray of an ability's several buffs: rows centred on the crosshair's height, their inner
+ * edge this far either side of the middle at any size setting, past every crosshair the game
+ * draws (the widest, Reticle IOS, reaches 109 at 1080p) but for zoomed scope and scanner views
+ * and tools whose rings fill the middle of the screen, which can't be cleared. With the HUD's
+ * own scale it moves with the dots, as the crosshairs do. */
+const TRAY_CLEAR = 113;
+/** From a tray's inner edge, its tick and the room round it, to its icons' middle. */
+const TRAY_INNER = 17;
+/** A tray's width beside the crosshair, out to where the crosshairs start again (Prime
+ * Lightning Gun's side marks, at 180 at 1080p). A tray grows with the size setting only as far
+ * as it still fits. */
+const TRAY_ROOM = 65;
+/** The most digits a tray's seconds run to, and a digit's width as a share of its size. */
+const TRAY_DIGITS = 3;
+const DIGIT_WIDTH = 0.6;
+/** A second tray on the same side goes under the first, this many rows on. */
+const TRAY_STACK = 1.5;
 /** The urgent other buff's extra room under a tray, so it doesn't read as one more row. */
 const URGENT_BREAK = 6;
-const TRAY_TOP = DOT_Y - 2;
-const TRAY_ROW = 12;
-const TRAY_ICON = 10;
-const TRAY_LEAD_ICON = 13;
-/** Unmarked rows, set back and smaller. */
-const TRAY_REST_OPACITY = 0.75;
+const TRAY_ROW = 27;
+const TRAY_ICON = 20;
+const TRAY_LEAD_ICON = 26;
+/** Unmarked running rows: smaller, barely set back. */
+const TRAY_REST_OPACITY = 0.95;
+/** Rows whose buff isn't running, further back. */
+const TRAY_IDLE_OPACITY = 0.45;
 const TRAY_REST_TEXT = 0.85;
 /** A dot for a buff the game has no icon for. */
 const TRAY_DOT = 2.2;
 /** The mark's tick, on the side facing the dots. */
-const TICK_HEIGHT = 7;
+const TICK_HEIGHT = 11;
 const TICK_WIDTH = 1.5;
 /** A name beside seconds, for a buff with no icon: smaller than the seconds, and whole. */
 const NOTE_TEXT = 0.7;
@@ -151,16 +170,33 @@ function useNow() {
   return now;
 }
 
+/** Where the HUD placed the dots, in the window, and how much it scaled them. */
+function hudPlacement(layout: BuffLayout) {
+  const unit = (UNIT_HEIGHT / layout.stage_height) * layout.hud_scale;
+  return {
+    x: CENTRE + (layout.x - layout.stage_width / 2) * unit,
+    y: CENTRE + (layout.y - layout.stage_height / 2 + STAGE_DROP) * unit,
+    scale: (unit * STAGE_PITCH) / PITCH,
+  };
+}
+
 /** Moves the strip, drawn around the measured dots, onto the dots as the HUD placed them. */
 function hudTransform(layout: BuffLayout | null) {
   if (!layout) {
     return "";
   }
-  const unit = (UNIT_HEIGHT / layout.stage_height) * layout.hud_scale;
-  const scale = (unit * STAGE_PITCH) / PITCH;
-  const x = CENTRE + (layout.x - layout.stage_width / 2) * unit;
-  const y = CENTRE + (layout.y - layout.stage_height / 2 + STAGE_DROP) * unit;
+  const { x, y, scale } = hudPlacement(layout);
   return `translate(${x} ${y}) scale(${scale}) translate(${-CENTRE} ${-DOT_Y})`;
+}
+
+/** The crosshair's height, the screen's middle, in the strip's own units once it has been
+ * nudged by `offset` and moved onto the HUD's dots. */
+function crosshairY(layout: BuffLayout | null, offset: number) {
+  if (!layout) {
+    return CENTRE - offset;
+  }
+  const { y, scale } = hudPlacement(layout);
+  return DOT_Y + (CENTRE - offset - y) / scale;
 }
 
 /** The middle of the slot at `position`, counted in pitches from the strip's middle. */
@@ -219,9 +255,21 @@ function Defs() {
       </filter>
       {Object.entries(TINTS).map(([colour, id]) => (
         <filter key={id} id={id}>
+          {/* the shape in one colour, edged dark so it holds on bright scenes */}
           <feFlood floodColor={colour} />
-          <feComposite in2="SourceAlpha" operator="in" />
-          <feDropShadow dx={0} dy={0} stdDeviation={0.5} floodColor="black" />
+          <feComposite in2="SourceAlpha" operator="in" result="fill" />
+          <feMorphology
+            in="SourceAlpha"
+            operator="dilate"
+            radius={0.7}
+            result="grown"
+          />
+          <feFlood floodColor="black" floodOpacity={0.75} />
+          <feComposite in2="grown" operator="in" result="edge" />
+          <feMerge>
+            <feMergeNode in="edge" />
+            <feMergeNode in="fill" />
+          </feMerge>
         </filter>
       ))}
     </defs>
@@ -374,7 +422,7 @@ function Icon({
   );
 }
 
-/** One ability's several buffs as rows down from `TRAY_TOP`, icons in a column at `x` and
+/** One ability's several buffs as rows from `top` down, icons in a column at `x` and
  * seconds beyond them on `side` (-1 left, 1 right), the marked buff larger, lit and ticked. */
 function Tray({
   buffs,
@@ -384,31 +432,43 @@ function Tray({
   now,
   warn,
   fontSize,
+  scale,
+  top,
 }: {
   buffs: BuffTimer[];
   lead: BuffTimer;
   x: number;
+  top: number;
   side: number;
   now: number;
   warn: number;
   fontSize: number;
+  scale: number;
 }) {
+  const leadIcon = TRAY_LEAD_ICON * scale;
   return (
     <g>
       {buffs.map((buff, index) => {
         const marked = buff.id === lead.id;
-        const y = TRAY_TOP + index * TRAY_ROW;
-        const size = marked ? TRAY_LEAD_ICON : TRAY_ICON;
-        const colour = colourOf(buff, now, warn);
-        const tickX = x - side * (TRAY_LEAD_ICON / 2 + 2.5);
+        const running = (remaining(buff, now) ?? 0) > 0;
+        const y = top + index * TRAY_ROW * scale;
+        const size = (marked ? TRAY_LEAD_ICON : TRAY_ICON) * scale;
+        /** A buff not running is only on offer, not a warning; the ring shows the marked one ending. */
+        const colour = running ? colourOf(buff, now, warn) : INK;
+        const tickX = x - side * (leadIcon / 2 + 2.5);
+        const opacity = marked
+          ? 1
+          : running
+            ? TRAY_REST_OPACITY
+            : TRAY_IDLE_OPACITY;
         return (
-          <g key={buff.id} opacity={marked ? 1 : TRAY_REST_OPACITY}>
+          <g key={buff.id} opacity={opacity}>
             {marked && (
               <line
                 x1={tickX}
                 x2={tickX}
-                y1={y - TICK_HEIGHT / 2}
-                y2={y + TICK_HEIGHT / 2}
+                y1={y - (TICK_HEIGHT * scale) / 2}
+                y2={y + (TICK_HEIGHT * scale) / 2}
                 stroke={INK}
                 strokeWidth={TICK_WIDTH}
                 strokeLinecap="round"
@@ -433,20 +493,45 @@ function Tray({
                 strokeWidth={0.8}
               />
             )}
-            <Seconds
-              text={seconds(buff, now)}
-              x={x + side * (TRAY_LEAD_ICON / 2 + 2)}
-              y={y}
-              colour={colour}
-              fontSize={fontSize * (marked ? 1 : TRAY_REST_TEXT)}
-              anchor={side < 0 ? "end" : "start"}
-              note={buff.icon ? undefined : buff.label}
-            />
+            {running && (
+              <Seconds
+                text={seconds(buff, now)}
+                x={x + side * (leadIcon / 2 + 2)}
+                y={y}
+                colour={colour}
+                fontSize={fontSize * (marked ? 1 : TRAY_REST_TEXT)}
+                anchor={side < 0 ? "end" : "start"}
+                note={buff.icon ? undefined : buff.label}
+              />
+            )}
           </g>
         );
       })}
     </g>
   );
+}
+
+/** How much the trays grow at the size setting `scale`: as much, unless that wouldn't fit
+ * their room beside the crosshair with seconds at `fontSize`, unscaled, beyond the icons. */
+function trayScale(scale: number, fontSize: number) {
+  const width =
+    TRAY_INNER +
+    TRAY_LEAD_ICON / 2 +
+    2 +
+    TRAY_DIGITS * DIGIT_WIDTH * fontSize +
+    TEXT_OUTLINE.strokeWidth / 2;
+  return Math.min(scale, TRAY_ROOM / width);
+}
+
+/** Each tray's first row's middle, for trays of `rows` rows stacked in one column: the first
+ * centred on `middle`, the rest under it. */
+function trayTops(rows: number[], middle: number, scale: number) {
+  let top = middle - (((rows[0] ?? 1) - 1) * TRAY_ROW * scale) / 2;
+  return rows.map((count) => {
+    const first = top;
+    top += (count + TRAY_STACK) * TRAY_ROW * scale;
+    return first;
+  });
 }
 
 /** Of several buffs, the running one that ends first. */
@@ -681,15 +766,16 @@ export function BuffStrip({
   const warn = style.warn_seconds;
   const scale = style.scale / 100;
   const fontSize = FONT_SIZE * TEXT_SCALE[textSize] * scale;
+  const trayGrowth = trayScale(scale, FONT_SIZE * TEXT_SCALE[textSize]);
   const slots = Array.from({ length: SLOTS }, (_, index) => ({
     x: slotX(index - (SLOTS - 1) / 2),
     side: index < SLOTS / 2 ? -1 : 1,
     buffs: buffs.filter((buff) => buff.slot === index + 1),
   }));
-  /** Trays, for abilities with several buffs: the running ones, and the marked one even once
-   * it has ended, in fixed places, stepping outward on their side. */
-  const outward = new Map<number, number>();
-  const trays = slots.flatMap(({ x, side, buffs }) => {
+  const middle = crosshairY(layout, style.offset);
+  /** Trays, for abilities with several buffs: every one the game still shows, running or not,
+   * in fixed places, a side's trays stacked in one column. */
+  const sided = slots.flatMap(({ x, side, buffs }) => {
     if (buffs.length < 2) {
       return [];
     }
@@ -697,26 +783,23 @@ export function BuffStrip({
     if (!lead) {
       return [];
     }
-    const rows = trayOrder(buffs).filter(
-      (buff) => buff.id === lead.id || (remaining(buff, now) ?? 0) > 0,
-    );
-    if (rows.length < 2) {
-      return [];
-    }
-    const step = outward.get(side) ?? 0;
-    outward.set(side, step + 1);
-    return [
-      {
-        key: x,
-        lead,
-        rows,
-        side,
-        x: CENTRE + side * (TRAY_OUT + step * TRAY_STEP),
-      },
-    ];
+    return [{ key: x, lead, rows: trayOrder(buffs), side }];
   });
-  /** The urgent other buff goes under the innermost tray on the right, if there is one. */
-  const right = trays.find((tray) => tray.side > 0);
+  const trays = [-1, 1].flatMap((side) => {
+    const column = sided.filter((tray) => tray.side === side);
+    const tops = trayTops(
+      column.map((tray) => tray.rows.length),
+      middle,
+      trayGrowth,
+    );
+    return column.map((tray, index) => ({
+      ...tray,
+      x: CENTRE + side * (TRAY_CLEAR + TRAY_INNER * trayGrowth),
+      top: tops[index] ?? middle,
+    }));
+  });
+  /** The urgent other buff goes under the last tray on the right, if there is one. */
+  const right = trays.filter((tray) => tray.side > 0).at(-1);
   const others = buffs.filter(
     (buff) => buff.slot === null || buff.slot > SLOTS,
   );
@@ -768,7 +851,9 @@ export function BuffStrip({
               side={tray.side}
               now={now}
               warn={warn}
-              fontSize={fontSize}
+              fontSize={(fontSize * trayGrowth) / scale}
+              scale={trayGrowth}
+              top={tray.top}
             />
           ))}
           <UrgentBuff
@@ -776,7 +861,9 @@ export function BuffStrip({
             x={right ? right.x : OTHER_X}
             y={
               right
-                ? TRAY_TOP + right.rows.length * TRAY_ROW + URGENT_BREAK
+                ? right.top +
+                  right.rows.length * TRAY_ROW * trayGrowth +
+                  URGENT_BREAK
                 : DOT_Y
             }
             now={now}

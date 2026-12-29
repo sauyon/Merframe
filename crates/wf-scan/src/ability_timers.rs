@@ -8,6 +8,10 @@
 //! `AddAbilityTimer`'s own code, then checked against the live object. The abilities it keeps
 //! are handles to the suit's ability objects, whose types name them.
 
+use std::sync::Arc;
+use std::time::Duration;
+
+use tracing::debug;
 use wf_mem::{MemoryReader, read_u32_le, read_u64_le};
 
 use crate::Result;
@@ -15,6 +19,7 @@ use crate::ability_cooldowns::{AbilityCooldown, CooldownFields};
 use crate::hud_vitals::{HudVitals, Vitals};
 use crate::swig::{Image, counted_arrays, indexed_arrays};
 use crate::type_names::TypeNames;
+use crate::watch::Background;
 
 const HUD_CLASS: &str = "LotusHudRedux";
 const ADD_TIMER: &str = "AddAbilityTimer";
@@ -31,6 +36,12 @@ const MAX_ABILITIES: u64 = 16;
 const MAX_TIMERS: u64 = 32;
 /// A label: a string with its text inline while short, ending in the room it has left.
 const LABEL: u64 = 16;
+/// The HUD is rebuilt between missions, and finding it scans the whole heap for several
+/// seconds. While it can't be read, [`HudTimers`] looks for it again this often, doubling up
+/// to [`SEARCH_MAX`] each time it isn't found, as in menus without one. The cap stays short so
+/// a mission's HUD is found soon after it loads, however long the player spent outside one.
+const SEARCH_EVERY: Duration = Duration::from_secs(10);
+const SEARCH_MAX: Duration = Duration::from_secs(30);
 
 /// One timer the HUD runs for an ability.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -73,7 +84,7 @@ impl AbilityTimers {
     pub fn locate<R: MemoryReader + ?Sized>(reader: &R) -> Result<Option<Self>> {
         let image = Image::read(reader)?;
         let Some(class) = image.class(HUD_CLASS) else {
-            tracing::debug!("No {HUD_CLASS} binding in the image");
+            debug!("No {HUD_CLASS} binding in the image");
             return Ok(None);
         };
         let Some(code) = class
@@ -81,12 +92,12 @@ impl AbilityTimers {
             .and_then(|wrapper| image.callee(wrapper))
             .and_then(|body| image.code(body, IMPL_SPAN))
         else {
-            tracing::debug!("No {HUD_CLASS}:{ADD_TIMER} implementation");
+            debug!("No {HUD_CLASS}:{ADD_TIMER} implementation");
             return Ok(None);
         };
         let names = TypeNames::locate(&image);
         if names.is_none() {
-            tracing::debug!("No type name lookup in the image");
+            debug!("No type name lookup in the image");
         }
         let counts = counted_arrays(code, 3);
         let lists = indexed_arrays(code);
@@ -111,7 +122,7 @@ impl AbilityTimers {
                 })
             });
         let Some(found) = found else {
-            tracing::debug!(
+            debug!(
                 ?counts,
                 ?lists,
                 "No live HUD matches its ability timer layout"
@@ -121,18 +132,18 @@ impl AbilityTimers {
         // Only once there is a HUD to read them from, as finding them reads through the image.
         let vitals = HudVitals::locate(&image);
         if vitals.is_none() {
-            tracing::debug!("No health or energy readouts in the image");
+            debug!("No health or energy readouts in the image");
         }
         let cooldowns = CooldownFields::locate(&image);
         if cooldowns.is_none() {
-            tracing::debug!("No ability cooldowns in the image");
+            debug!("No ability cooldowns in the image");
         }
         let labels = class
             .method(&image, SET_TIMER)
             .and_then(|wrapper| image.callee(wrapper))
             .and_then(|body| found.label_array(reader, &image, body));
         if labels.is_none() {
-            tracing::debug!("No {HUD_CLASS}:{SET_TIMER} labels");
+            debug!("No {HUD_CLASS}:{SET_TIMER} labels");
         }
         Ok(Some(Self {
             vitals,
@@ -310,6 +321,76 @@ fn seconds(label: &[u8; 16]) -> Option<f32> {
 
 fn array<R: MemoryReader + ?Sized>(reader: &R, at: u64, stride: u64) -> Option<(u64, u64)> {
     header_of(&reader.read_vec(at, HEADER).ok()?, stride)
+}
+
+/// The HUD's ability timers, kept track of from one read to the next, looking for the HUD on
+/// a thread of its own whenever it can't be read.
+#[derive(Debug)]
+pub struct HudTimers {
+    timers: Option<AbilityTimers>,
+    search: Background<AbilityTimers>,
+}
+
+impl Default for HudTimers {
+    fn default() -> Self {
+        Self {
+            timers: None,
+            search: Background::new("locate ability timers", SEARCH_EVERY, SEARCH_MAX),
+        }
+    }
+}
+
+/// Everything [`HudTimers`] reads from the HUD at once; empty while it has no HUD.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TimerReadout {
+    /// Every running timer.
+    pub timers: Vec<AbilityTimer>,
+    /// The cooldowns the game keeps on the abilities themselves.
+    pub cooldowns: Vec<AbilityCooldown>,
+    /// The seconds ability scripts write under their icons themselves.
+    pub labels: Vec<AbilityLabel>,
+    /// The suit's abilities, in slot order.
+    pub abilities: Option<Vec<String>>,
+    /// The player's health, shields and energy as the HUD shows them.
+    pub vitals: Option<Vitals>,
+}
+
+impl HudTimers {
+    /// Whether the HUD has been found, though it may no longer read.
+    pub fn located(&self) -> bool {
+        self.timers.is_some()
+    }
+
+    /// What the HUD shows now, starting a search for it when it can't be read and none ran
+    /// too recently.
+    pub fn read<R: MemoryReader + ?Sized + 'static>(&mut self, reader: &Arc<R>) -> TimerReadout {
+        if let Some(found) = self.search.finished() {
+            self.timers = found;
+        }
+        let timers = self.timers.and_then(|timers| timers.read(reader.as_ref()));
+        if timers.is_none() {
+            let reader = Arc::clone(reader);
+            self.search.start(move || {
+                let located = AbilityTimers::locate(reader.as_ref()).unwrap_or_else(|error| {
+                    debug!(%error, "Ability timers not located");
+                    None
+                });
+                debug!(?located, "Ability timers searched for");
+                located
+            });
+        }
+        let Some(found) = self.timers else {
+            return TimerReadout::default();
+        };
+        let reader = reader.as_ref();
+        TimerReadout {
+            timers: timers.unwrap_or_default(),
+            cooldowns: found.cooldowns(reader).unwrap_or_default(),
+            labels: found.labels(reader).unwrap_or_default(),
+            abilities: found.abilities(reader),
+            vitals: found.vitals(reader),
+        }
+    }
 }
 
 #[cfg(test)]
