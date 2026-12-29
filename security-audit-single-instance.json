@@ -1,0 +1,531 @@
+{
+  "audit_date": "2026-11-01",
+  "assessment": "Do not approve or ship tauri-plugin-single-instance 2.5.4 unchanged: an isolated cross-process Windows probe confirmed premature callback destruction with a stale live-window userdata pointer. Fix or remove the plugin before release.",
+  "scope": {
+    "pr": "https://github.com/akshualy/Merframe/pull/146",
+    "pr_head_commit": "95d18c367430c6c9a79724af5123a5da59388f04",
+    "current_branch_commit": "e556c6c2c5330ac77881d3327deaf0812f1c472a",
+    "exact_plugin": "tauri-plugin-single-instance =2.5.4",
+    "manual_review": [
+      "Every packaged plugin Rust source file, manifest and package test",
+      "Windows named mutex, hidden-window creation, IPC parsing and object lifetime",
+      "Linux session D-Bus ownership, input delivery and error handling",
+      "macOS socket handling (static only; not a supported Merframe target)",
+      "Merframe callback and disabled optional plugin features",
+      "Selected zbus 5.19.0 authentication/framing code"
+    ],
+    "automated_review": [
+      "Crate archive SHA-256 against Cargo.lock and live crates.io metadata",
+      "All 16 archived files against the installed source",
+      "Six Rust implementation/test files against the recorded upstream commit",
+      "Live OSV query for 504 registry packages in the PR lockfile dependency closure",
+      "Advisory comparison for affected packages in current hardened branch",
+      "Eight isolated Windows scenarios using the real pinned plugin and Tauri MockRuntime"
+    ],
+    "limits": [
+      "No Linux or macOS execution was available.",
+      "Dependency closure is a lockfile over-approximation including other-platform and shared Tauri dependencies; advisory presence does not prove runtime reachability.",
+      "Transitive packages were advisory-scanned; this was not a full manual source audit of 504 crates.",
+      "No live Merframe process was targeted.",
+      "The lifetime probe stops before using the freed pointer: remote code execution, an actual crash, and privilege escalation were not demonstrated.",
+      "Lower-integrity or cross-user exploitation was not tested. Windows UIPI normally restricts sends to equal/lower-integrity targets."
+    ]
+  },
+  "findings": [
+    {
+      "id": "SI-01",
+      "severity": "medium",
+      "category": "local memory safety / CWE-416",
+      "title": "Spoofed WM_DESTROY frees callback state while leaving a live window with a dangling pointer",
+      "status": "confirmed by cross-process lifetime probe and source review",
+      "location": {
+        "file": "src/platform_impl/windows.rs",
+        "free_lines": [
+          212,
+          214
+        ],
+        "subsequent_dereference_lines": [
+          53,
+          54,
+          207,
+          208
+        ]
+      },
+      "source": "https://github.com/tauri-apps/plugins-workspace/blob/44293a5722efcaf27060504e63b17aeba721b40f/plugins/single-instance/src/platform_impl/windows.rs#L181-L214",
+      "preconditions": "Another local process that Windows permits to send messages to this window (tested: same desktop and integrity level). No token, legitimate second instance or plugin-specific authentication was required.",
+      "evidence": "A separate test process sent WM_DESTROY to the uniquely named harness window. A Drop guard confirmed destruction of the callback capture, while IsWindow stayed true and GWLP_USERDATA stayed nonzero and unchanged. A later WM_COPYDATA reaches UserData::from_hwnd and dereferences that freed allocation; a later destruction can free it again.",
+      "impact": "Externally triggerable invalid object lifetime in an unsafe Windows message handler. Subsequent callback delivery or real teardown has a use-after-free/double-free path. No exploit beyond the dangling-state condition was executed, and no privilege-boundary crossing was established.",
+      "merframe_exposure": "Present even though Merframe ignores argv/cwd: the unsafe lifetime handling runs inside the plugin before application callback policy.",
+      "remediation": "Keep ownership of callback data outside spoofable lifecycle-message handling, or clear userdata before freeing it and safely reject null/already-destroyed state on every access. Make destruction idempotent and add a cross-process lifecycle regression test. Merely moving the same unguarded free to a different message is insufficient.",
+      "probe": {
+        "callback_count": 0,
+        "callback_storage_dropped": true,
+        "scenario": "destroy",
+        "sender_blocked": false,
+        "userdata_still_nonzero": true,
+        "userdata_unchanged": true,
+        "window_still_exists": true
+      }
+    },
+    {
+      "id": "SI-02",
+      "severity": "low",
+      "category": "availability / singleton correctness",
+      "title": "Ownership errors and startup races can disable single-instance enforcement",
+      "status": "Windows failure paths reproduced; Linux confirmed by source only",
+      "sources": [
+        "https://github.com/tauri-apps/plugins-workspace/blob/44293a5722efcaf27060504e63b17aeba721b40f/plugins/single-instance/src/platform_impl/windows.rs#L73-L145",
+        "https://github.com/tauri-apps/plugins-workspace/blob/44293a5722efcaf27060504e63b17aeba721b40f/plugins/single-instance/src/platform_impl/linux.rs#L56-L106",
+        "https://github.com/tauri-apps/plugins-workspace/issues/3542"
+      ],
+      "evidence": [
+        "Precreating the test mutex without an IPC window let plugin setup succeed with no receiver. This also models the primary mutex-to-window startup gap.",
+        "Precreating a named event at the mutex name made CreateMutexW fail with ERROR_INVALID_HANDLE; plugin setup still succeeded and created an IPC window without a valid ownership mutex.",
+        "On Linux, an invalid or unavailable session bus is explicitly logged and followed by successful setup without protection."
+      ],
+      "impact": "The app must not rely on this plugin for exclusive access to security-sensitive resources. Duplicate processes or missed activation are possible. Data corruption or privilege escalation were not demonstrated.",
+      "remediation": "Validate all ownership and receiver-creation results, fail closed or clearly expose loss of single-instance support, and handle the mutex-to-receiver readiness gap with a bounded wait.",
+      "probes": [
+        {
+          "plugin_setup_succeeded": true,
+          "receiver_exists": false,
+          "scenario": "precreated-mutex"
+        },
+        {
+          "plugin_setup_succeeded": true,
+          "receiver_exists": true,
+          "scenario": "object-type-collision"
+        }
+      ]
+    },
+    {
+      "id": "SI-03",
+      "severity": "informational",
+      "category": "Linux dependency maintenance",
+      "title": "The Linux zbus 5 dependency graph contains three unmaintained crates",
+      "status": "confirmed by current lockfile and live RustSec/OSV records",
+      "packages": [
+        {
+          "name": "zbus_names",
+          "current_version": "4.3.5",
+          "advisory": "RUSTSEC-2026-0371"
+        },
+        {
+          "name": "zvariant",
+          "current_version": "5.15.1",
+          "advisory": "RUSTSEC-2026-0370"
+        },
+        {
+          "name": "zvariant_derive",
+          "current_version": "5.15.1",
+          "advisory": "RUSTSEC-2026-0372"
+        }
+      ],
+      "sources": [
+        "https://rustsec.org/advisories/RUSTSEC-2026-0370.html",
+        "https://rustsec.org/advisories/RUSTSEC-2026-0371.html",
+        "https://rustsec.org/advisories/RUSTSEC-2026-0372.html"
+      ],
+      "impact": "Maintenance notices, not proof of exploitable vulnerabilities. These crates were already in upstream main through existing dependencies, so PR #146 adds only one new package. The earlier hardened c5c5d22 tree had removed this stack; adding the plugin reintroduced it to the buff branch.",
+      "remediation": "Prefer a maintained upstream plugin release/backport that migrates to zbus 6, or choose a narrower implementation. Do not call the present Linux graph advisory-clean."
+    }
+  ],
+  "additional_observations": [
+    {
+      "topic": "Activation trust boundary",
+      "result": "A separate process can send valid, legacy or empty payloads to trigger the callback. Unknown message tags are ignored. There is no executable-identity authentication, and forwarded argv/cwd must be untrusted. Merframe currently ignores both; observed application policy only restores and focuses the main window."
+    },
+    {
+      "topic": "Negative lifecycle test",
+      "result": "The cross-process WM_CREATE test was blocked by Windows and left state unchanged. No externally reachable initialization-pointer corruption is claimed."
+    },
+    {
+      "topic": "Data handling",
+      "result": "Windows payload length is used to create strings and an argument vector without an application-specific cap. Linux relies on D-Bus/zbus message framing (128 MiB maximum) and has no smaller plugin-specific limit. Resource exhaustion was not demonstrated."
+    },
+    {
+      "topic": "Linux D-Bus identity",
+      "result": "A session bus normally authenticates users, not which executable owns a well-known name. The plugin forbids name replacement but does not verify that an existing owner is Merframe before forwarding argv/cwd. Same-session name squatting is a conditional metadata-disclosure/availability risk; it was not dynamically tested."
+    },
+    {
+      "topic": "macOS static review",
+      "result": "The deterministic /tmp socket path is not user-specific, no peer UID validation is visible, reads are unbounded and sequential without an application timeout, and several setup errors fail open. Merframe currently targets Windows/Linux; no macOS exploitation was tested."
+    },
+    {
+      "topic": "Positive checks",
+      "result": "The plugin itself has build=false and no proc-macro role. No shell execution, credential-store access, process-memory writes, or deliberate internet upload logic was found in reviewed plugin source. Optional deep-link and semver features are not enabled by Merframe. These observations are not a malware-free guarantee for every dependency."
+    }
+  ],
+  "provenance": {
+    "name": "tauri-plugin-single-instance",
+    "version": "2.5.4",
+    "registry_checksum": "561cd99484561bc39c954768e7b41a66cebbe1ac3d9d081c34361f740c489e2c",
+    "registry_published_at": "2026-10-14T19:17:28.226500Z",
+    "vcs": {
+      "git": {
+        "sha1": "44293a5722efcaf27060504e63b17aeba721b40f"
+      },
+      "path_in_vcs": "plugins/single-instance"
+    },
+    "archive_files_verified": 16,
+    "archive_source_mismatches": [],
+    "upstream_source_checks": [
+      {
+        "path": "src/lib.rs",
+        "url": "https://raw.githubusercontent.com/tauri-apps/plugins-workspace/44293a5722efcaf27060504e63b17aeba721b40f/plugins/single-instance/src/lib.rs",
+        "sha256": "abb81c0e2c577e18012115aaa235c4579aec905ae338b879294c939665e96b72"
+      },
+      {
+        "path": "src/platform_impl/windows.rs",
+        "url": "https://raw.githubusercontent.com/tauri-apps/plugins-workspace/44293a5722efcaf27060504e63b17aeba721b40f/plugins/single-instance/src/platform_impl/windows.rs",
+        "sha256": "3859d8ecebf8a4a88cb56221de4da188d0f29198142d2edd2f8a0c25cc6cf6c5"
+      },
+      {
+        "path": "src/platform_impl/linux.rs",
+        "url": "https://raw.githubusercontent.com/tauri-apps/plugins-workspace/44293a5722efcaf27060504e63b17aeba721b40f/plugins/single-instance/src/platform_impl/linux.rs",
+        "sha256": "ab80353c94914066dd627565439adc07d1f941b1378f5a00d56bf0f898d10ea9"
+      },
+      {
+        "path": "src/platform_impl/macos.rs",
+        "url": "https://raw.githubusercontent.com/tauri-apps/plugins-workspace/44293a5722efcaf27060504e63b17aeba721b40f/plugins/single-instance/src/platform_impl/macos.rs",
+        "sha256": "626c9cccda37882eb23e7b784b45e5f7bf5c34b921df7d25c28e8edc82414577"
+      },
+      {
+        "path": "src/semver_compat.rs",
+        "url": "https://raw.githubusercontent.com/tauri-apps/plugins-workspace/44293a5722efcaf27060504e63b17aeba721b40f/plugins/single-instance/src/semver_compat.rs",
+        "sha256": "47db3f6de465b7a43faa1e92f90413feb6eb43dc6c227ef5b9b86c342392d600"
+      },
+      {
+        "path": "tests/dbus_errors.rs",
+        "url": "https://raw.githubusercontent.com/tauri-apps/plugins-workspace/44293a5722efcaf27060504e63b17aeba721b40f/plugins/single-instance/tests/dbus_errors.rs",
+        "sha256": "e7bf4fe7ae2c4e94766e2fc74e85dd2e436e9220bac6a0d429f8dd228c95e912"
+      }
+    ]
+  },
+  "dependency_advisories": {
+    "scan_endpoint": "https://api.osv.dev/v1/querybatch",
+    "registry_closure_count": 504,
+    "plugin_advisory_returned": false,
+    "new_packages_in_pr": [
+      {
+        "name": "tauri-plugin-single-instance",
+        "version": "2.5.4"
+      }
+    ],
+    "pr_packages_with_hits": [
+      {
+        "name": "glib",
+        "version": "0.18.5",
+        "advisories": {
+          "GHSA-wrw7-89jp-8q8g": "Unsoundness in `Iterator` and `DoubleEndedIterator` impls for `glib::VariantStrIter`",
+          "RUSTSEC-2024-0429": "Unsoundness in `Iterator` and `DoubleEndedIterator` impls for `glib::VariantStrIter`"
+        },
+        "already_in_pr_base": true
+      },
+      {
+        "name": "proc-macro-error",
+        "version": "1.0.4",
+        "advisories": {
+          "RUSTSEC-2024-0370": "proc-macro-error is unmaintained"
+        },
+        "already_in_pr_base": true
+      },
+      {
+        "name": "rustls",
+        "version": "0.23.45",
+        "advisories": {
+          "GHSA-c8m5-c952-6cm4": "Rustls: Session Debug formatting exposes TLS master secrets and resumption PSKs",
+          "GHSA-h2v8-394m-p7vv": "Rustls: Brotli certificate decompression can allocate an attacker-controlled amount of memory up to 1 GiB before authentication.",
+          "GHSA-vp88-798v-h67f": "rustls: ECH rejection can expose buffered application data to authenticated outer server before `ech_required` alert",
+          "GHSA-w44r-93j7-qv28": "rustls: An unauthenticated ServerHello poisons the per-name key-exchange record, so later ClientHellos carry only a classical X25519 share",
+          "RUSTSEC-2026-0346": "`Debug` impls for client session values expose TLS secrets",
+          "RUSTSEC-2026-0347": "Buffered application data sent to outer server after ECH rejection",
+          "RUSTSEC-2026-0348": "Brotli certificate decompression can allocate up to 1 GiB before authentication",
+          "RUSTSEC-2026-0349": "Unauthenticated ServerHello can downgrade later connections to classical key exchange"
+        },
+        "already_in_pr_base": true
+      },
+      {
+        "name": "rustls-webpki",
+        "version": "0.103.15",
+        "advisories": {
+          "RUSTSEC-2026-0382": "Certificate verification may accept distrusted intermediates"
+        },
+        "already_in_pr_base": true
+      },
+      {
+        "name": "tokio",
+        "version": "1.53.2",
+        "advisories": {
+          "RUSTSEC-2026-0386": "`AsyncFd::new` and related constructors violate I/O safety"
+        },
+        "already_in_pr_base": true
+      },
+      {
+        "name": "webpki-root-certs",
+        "version": "1.0.9",
+        "advisories": {
+          "RUSTSEC-2026-0383": "Bundled root certificates allow trust in distrusted emSign intermediates"
+        },
+        "already_in_pr_base": true
+      },
+      {
+        "name": "zbus_names",
+        "version": "4.3.4",
+        "advisories": {
+          "RUSTSEC-2026-0371": "`zbus_names` is unmaintained"
+        },
+        "already_in_pr_base": true
+      },
+      {
+        "name": "zvariant",
+        "version": "5.15.0",
+        "advisories": {
+          "RUSTSEC-2026-0370": "`zvariant` is unmaintained"
+        },
+        "already_in_pr_base": true
+      },
+      {
+        "name": "zvariant_derive",
+        "version": "5.15.0",
+        "advisories": {
+          "RUSTSEC-2026-0372": "`zvariant_derive` is unmaintained"
+        },
+        "already_in_pr_base": true
+      }
+    ],
+    "interpretation": "All nine advisory-hit package versions were already in the PR base. Some hits are aliases or maintenance notices, and several TLS findings require optional features or specific usage. No claim is made that all are exploitable in Merframe.",
+    "current_branch_comparison": {
+      "commit": "e556c6c2c5330ac77881d3327deaf0812f1c472a",
+      "packages": [
+        {
+          "name": "glib",
+          "pr_version": "0.18.5",
+          "current_version": "0.18.5",
+          "source": "workspace-or-local-patch",
+          "advisories": [
+            {
+              "id": "GHSA-wrw7-89jp-8q8g",
+              "summary": "Unsoundness in `Iterator` and `DoubleEndedIterator` impls for `glib::VariantStrIter`",
+              "aliases": [
+                "RUSTSEC-2024-0429"
+              ]
+            },
+            {
+              "id": "RUSTSEC-2024-0429",
+              "summary": "Unsoundness in `Iterator` and `DoubleEndedIterator` impls for `glib::VariantStrIter`",
+              "aliases": [
+                "GHSA-wrw7-89jp-8q8g"
+              ]
+            }
+          ]
+        },
+        {
+          "name": "proc-macro-error",
+          "pr_version": "1.0.4",
+          "current_version": null,
+          "advisories": []
+        },
+        {
+          "name": "rustls",
+          "pr_version": "0.23.45",
+          "current_version": "0.23.46",
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "advisories": []
+        },
+        {
+          "name": "rustls-webpki",
+          "pr_version": "0.103.15",
+          "current_version": "0.103.16",
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "advisories": []
+        },
+        {
+          "name": "tokio",
+          "pr_version": "1.53.2",
+          "current_version": "1.53.3",
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "advisories": []
+        },
+        {
+          "name": "webpki-root-certs",
+          "pr_version": "1.0.9",
+          "current_version": "1.0.10",
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "advisories": []
+        },
+        {
+          "name": "zbus_names",
+          "pr_version": "4.3.4",
+          "current_version": "4.3.5",
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "advisories": [
+            {
+              "id": "RUSTSEC-2026-0371",
+              "summary": "`zbus_names` is unmaintained",
+              "aliases": []
+            }
+          ]
+        },
+        {
+          "name": "zvariant",
+          "pr_version": "5.15.0",
+          "current_version": "5.15.1",
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "advisories": [
+            {
+              "id": "RUSTSEC-2026-0370",
+              "summary": "`zvariant` is unmaintained",
+              "aliases": []
+            }
+          ]
+        },
+        {
+          "name": "zvariant_derive",
+          "pr_version": "5.15.0",
+          "current_version": "5.15.1",
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "advisories": [
+            {
+              "id": "RUSTSEC-2026-0372",
+              "summary": "`zvariant_derive` is unmaintained",
+              "aliases": []
+            }
+          ]
+        }
+      ]
+    },
+    "current_local_glib_patch": "The current branch uses local glib 0.18.5 with the previously recorded VariantStrIter out-pointer backport. Version-only OSV results still flag that version; this is separate from the new plugin and was not silently suppressed."
+  },
+  "dynamic_test_environment": {
+    "host": "Windows x86_64",
+    "runtime": "tauri 2.12.1 MockRuntime",
+    "plugin": "unmodified registry tauri-plugin-single-instance 2.5.4",
+    "isolation": "Unique org.merframe.SecurityAudit identifiers; dedicated receiver and sender processes; hidden helper processes; no real app identifiers used.",
+    "scenarios": [
+      {
+        "scenario": "valid",
+        "exit_code": 0,
+        "stdout": "{\"callback_count\":1,\"callback_storage_dropped\":false,\"scenario\":\"valid\",\"sender_blocked\":false,\"userdata_still_nonzero\":true,\"userdata_unchanged\":true,\"window_still_exists\":true}\n",
+        "stderr": "",
+        "observation": {
+          "callback_count": 1,
+          "callback_storage_dropped": false,
+          "scenario": "valid",
+          "sender_blocked": false,
+          "userdata_still_nonzero": true,
+          "userdata_unchanged": true,
+          "window_still_exists": true
+        }
+      },
+      {
+        "scenario": "legacy",
+        "exit_code": 0,
+        "stdout": "{\"callback_count\":1,\"callback_storage_dropped\":false,\"scenario\":\"legacy\",\"sender_blocked\":false,\"userdata_still_nonzero\":true,\"userdata_unchanged\":true,\"window_still_exists\":true}\n",
+        "stderr": "",
+        "observation": {
+          "callback_count": 1,
+          "callback_storage_dropped": false,
+          "scenario": "legacy",
+          "sender_blocked": false,
+          "userdata_still_nonzero": true,
+          "userdata_unchanged": true,
+          "window_still_exists": true
+        }
+      },
+      {
+        "scenario": "unknown",
+        "exit_code": 0,
+        "stdout": "{\"callback_count\":0,\"callback_storage_dropped\":false,\"scenario\":\"unknown\",\"sender_blocked\":false,\"userdata_still_nonzero\":true,\"userdata_unchanged\":true,\"window_still_exists\":true}\n",
+        "stderr": "",
+        "observation": {
+          "callback_count": 0,
+          "callback_storage_dropped": false,
+          "scenario": "unknown",
+          "sender_blocked": false,
+          "userdata_still_nonzero": true,
+          "userdata_unchanged": true,
+          "window_still_exists": true
+        }
+      },
+      {
+        "scenario": "empty",
+        "exit_code": 0,
+        "stdout": "{\"callback_count\":1,\"callback_storage_dropped\":false,\"scenario\":\"empty\",\"sender_blocked\":false,\"userdata_still_nonzero\":true,\"userdata_unchanged\":true,\"window_still_exists\":true}\n",
+        "stderr": "",
+        "observation": {
+          "callback_count": 1,
+          "callback_storage_dropped": false,
+          "scenario": "empty",
+          "sender_blocked": false,
+          "userdata_still_nonzero": true,
+          "userdata_unchanged": true,
+          "window_still_exists": true
+        }
+      },
+      {
+        "scenario": "precreated-mutex",
+        "exit_code": 0,
+        "stdout": "{\"plugin_setup_succeeded\":true,\"receiver_exists\":false,\"scenario\":\"precreated-mutex\"}\n",
+        "stderr": "",
+        "observation": {
+          "plugin_setup_succeeded": true,
+          "receiver_exists": false,
+          "scenario": "precreated-mutex"
+        }
+      },
+      {
+        "scenario": "object-type-collision",
+        "exit_code": 0,
+        "stdout": "{\"plugin_setup_succeeded\":true,\"receiver_exists\":true,\"scenario\":\"object-type-collision\"}\n",
+        "stderr": "",
+        "observation": {
+          "plugin_setup_succeeded": true,
+          "receiver_exists": true,
+          "scenario": "object-type-collision"
+        }
+      },
+      {
+        "scenario": "destroy",
+        "exit_code": 0,
+        "stdout": "{\"callback_count\":0,\"callback_storage_dropped\":true,\"scenario\":\"destroy\",\"sender_blocked\":false,\"userdata_still_nonzero\":true,\"userdata_unchanged\":true,\"window_still_exists\":true}\n",
+        "stderr": "",
+        "observation": {
+          "callback_count": 0,
+          "callback_storage_dropped": true,
+          "scenario": "destroy",
+          "sender_blocked": false,
+          "userdata_still_nonzero": true,
+          "userdata_unchanged": true,
+          "window_still_exists": true
+        }
+      },
+      {
+        "scenario": "create",
+        "exit_code": 0,
+        "stdout": "{\"callback_count\":0,\"callback_storage_dropped\":false,\"scenario\":\"create\",\"sender_blocked\":true,\"userdata_still_nonzero\":true,\"userdata_unchanged\":true,\"window_still_exists\":true}\n",
+        "stderr": "",
+        "observation": {
+          "callback_count": 0,
+          "callback_storage_dropped": false,
+          "scenario": "create",
+          "sender_blocked": true,
+          "userdata_still_nonzero": true,
+          "userdata_unchanged": true,
+          "window_still_exists": true
+        }
+      }
+    ],
+    "harness_manifest": "target/single-instance-audit/harness/Cargo.toml",
+    "harness_source": "target/single-instance-audit/harness/src/main.rs",
+    "runner": "target/single-instance-audit/run_probes.py",
+    "evidence_files": [
+      "target/single-instance-audit/provenance-and-advisories.json",
+      "target/single-instance-audit/current-branch-advisory-comparison.json",
+      "target/single-instance-audit/windows-probe-results.json"
+    ],
+    "harness_source_sha256": "ac6a965c63ec66580eb1a9aa3a83251b5e0939dd8b534f614296ec29c9296024"
+  },
+  "recommended_disposition": "Keep PR #146 in draft. Do not ship this plugin unchanged; address the Windows lifetime bug first and review the singleton failure policy and Linux maintenance dependency before approval.",
+  "external_changes": "No PR comments, upstream security reports, dependency edits, or production-code changes were made as part of this audit."
+}
