@@ -4,7 +4,9 @@ import { toast } from "sonner";
 import type {
   AppEvent,
   ArbitrationDashboard,
+  ArsenyxCatalog,
   Auction,
+  BuildCalculator,
   CommandError,
   ComparedStat,
   CraftDetails,
@@ -104,6 +106,8 @@ function since(sinceMs?: number): Args {
 }
 
 export const api = {
+  buildCalculator: () => call<BuildCalculator>("build_calculator"),
+  arsenyxCatalog: () => call<ArsenyxCatalog>("arsenyx_catalog"),
   inventoryTab: () => call<InventoryTab>("inventory_tab"),
   foundryTab: () => call<FoundryTab>("foundry_tab"),
   craftTree: (uniqueName: string) =>

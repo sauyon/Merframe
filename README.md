@@ -15,6 +15,8 @@ Merframe displays information about:
  - warframe.market trading
  - warframe.market analytics
  - Stats
+ - Build calculator: import saved equipment configurations from the game and open
+   them in Arsenyx.
 
 In-game overlays are available on Windows, X11 and XWayland (This includes Wayland and Hyprland since Proton uses XWayland).
 
@@ -100,6 +102,23 @@ Diagnostics: `RUST_LOG=merframe_lib=debug,wf_scan=debug pnpm tauri dev`.
 App data: `~/.local/share/Merframe/` on Linux, `%APPDATA%\Merframe\` on Windows.
 App data holds the SQLite store, the last inventory as `inventory.json.gz`, WFCD image/data cache, settings, and `merframe.log`.
 
+### Build calculator
+
+Open **Build Calculator** to browse the equipment and configurations in your last
+inventory snapshot. **Pull from game** reads a fresh snapshot; **Reload saved data**
+refreshes the view without scanning. Select a configuration, or include all configs,
+then use **Open in Arsenyx** to open an unsaved build in your browser. You can also
+copy its link. Calculation and editing happen in Arsenyx.
+
+The handoff preserves mod positions and ranks, aura/stance/exilus slots, arcanes,
+slot polarity overrides, resolvable Riven rolls, recognized Archon Shard effects,
+and a resolvable Helminth replacement. Equipment is matched against Arsenyx's live
+catalog by its game path. Unsupported equipment, unknown upgrade IDs or ranks,
+unrecognized shard effects, and differing Helminth replacements across configs
+are reported before export. Check equipment rank, modular parts, Incarnon choices,
+and conditional buffs in the calculator. Edits in Arsenyx are not written back to
+the game.
+
 ## Privacy
 
 The warframe.market session token (allows acting as you) is stored in Windows Credential Manager or the desktop Secret Service on Linux (for example GNOME Keyring or KDE Wallet). Merframe does not write new plaintext token files. Existing `market_token` files and legacy JSON tokens migrate on the next successful credential-store access; plaintext copies are removed only after the secure write is verified. Logging out removes both secure and legacy copies.
@@ -114,6 +133,10 @@ Services Merframe talks to:
 - `api.merframe.net`: a price cache run by me, so that Merframe does not ask warframe.market for every item separately. The app fetches this every 15 minutes by default and only downloads it when it changed. The cache itself checks Prime parts and sets every 30 minutes, other items with orders every 4 hours, the rest daily, and refreshes trade volumes and the 90-day history once a day. A price in Merframe is for Prime items at most about half an hour old, for anything else likely a couple hours.
 - `raw.githubusercontent.com`: item data from WFCD's `warframe-items`.
 - `cdn.warframestat.us`: item images, downloaded once and kept in the app data directory.
+- `www.arsenyx.com`: public equipment, mod, and arcane catalogs, fetched when the
+  build calculator is opened and cached in memory for an hour. Opening or sharing
+  a calculator link includes the selected equipment and configuration details in
+  that URL; it excludes account IDs, equipment instance IDs, and custom names.
 - A Discord webhook, only if you set one up under notifications.
 
 ## How does Merframe work?

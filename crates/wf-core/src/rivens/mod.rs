@@ -86,6 +86,22 @@ fn attribute_index<'a>(
 }
 
 impl<'a> Grader<'a> {
+    pub(crate) fn calculator_attributes(
+        &self,
+        upgrade: &wf_inventory::Upgrade,
+        weapon: Option<&wf_data::Item>,
+    ) -> Vec<AttributeGrade> {
+        let Some(fingerprint) = upgrade.fingerprint() else {
+            return Vec::new();
+        };
+        self.graded(
+            &fingerprint,
+            self.riven_type(&upgrade.item_type),
+            weapon.and_then(|item| item.omega_attenuation),
+            None,
+        )
+    }
+
     pub(crate) fn new(
         catalog: &'a Catalog,
         items: &'a ItemTable,

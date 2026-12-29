@@ -12,6 +12,12 @@ use crate::runtime::{self, AppEvent};
 use crate::state::{lock, read};
 
 #[tauri::command]
+pub async fn build_calculator(state: Shared<'_>) -> CommandResult<wf_core::BuildCalculator> {
+    let state = ready(&state).await?;
+    compute(state, wf_core::Core::build_calculator).await
+}
+
+#[tauri::command]
 pub async fn inventory_tab(state: Shared<'_>) -> CommandResult<InventoryTab> {
     let state = ready(&state).await?;
     compute(state, wf_core::Core::inventory_tab).await

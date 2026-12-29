@@ -35,10 +35,18 @@ pub struct AbilityOverride {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct LoadoutConfig {
+    pub name: Option<String>,
     #[serde(default)]
     pub upgrades: Vec<String>,
     #[serde(default)]
     pub ability_override: Option<AbilityOverride>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct SlotPolarity {
+    pub slot: usize,
+    pub value: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -51,6 +59,8 @@ pub struct EquipmentItem {
     pub xp: u64,
     pub features: Option<u32>,
     pub polarized: Option<u32>,
+    #[serde(default)]
+    pub polarity: Vec<SlotPolarity>,
     pub upgrade_ver: Option<u32>,
     pub skill_tree: Option<String>,
     #[serde(default)]

@@ -19,6 +19,11 @@ import { useMarketItemsStore } from "@/stores/market-items-store";
 const AboutPage = lazy(() =>
   import("@/pages/about").then((m) => ({ default: m.AboutPage })),
 );
+const BuildCalculatorPage = lazy(() =>
+  import("@/pages/build-calculator").then((m) => ({
+    default: m.BuildCalculatorPage,
+  })),
+);
 const AnalyticsPage = lazy(() =>
   import("@/pages/analytics/analytics").then((m) => ({
     default: m.AnalyticsPage,
@@ -159,6 +164,7 @@ function Shell() {
                 <Route path="/arbitrations" element={<ArbitrationsPage />} />
                 <Route path="/foundry" element={<FoundryPage />} />
                 <Route path="/inventory" element={<InventoryPage />} />
+                <Route path="/builds" element={<BuildCalculatorPage />} />
                 <Route path="/relics" element={<RelicPlannerPage />} />
                 <Route path="/rivens" element={<RivensPage />} />
                 <Route path="/overlays" element={<OverlaysPage />} />

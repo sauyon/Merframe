@@ -128,6 +128,8 @@ fn commands<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool {
         commands::trades::update_trade,
         commands::trades::delete_trade,
         commands::tabs::inventory_tab,
+        commands::tabs::build_calculator,
+        commands::builds::arsenyx_catalog,
         commands::tabs::foundry_tab,
         commands::tabs::craft_tree,
         commands::tabs::mastery_tab,

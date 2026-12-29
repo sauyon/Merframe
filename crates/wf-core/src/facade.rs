@@ -91,7 +91,11 @@ fn unmastered<'a>(account: Option<&Account>, catalog: &'a Catalog) -> HashSet<&'
 /// The last part of a game path: `/Lotus/Upgrades/.../AbilityDurationOnCast` gives
 /// `AbilityDurationOnCast`.
 fn stem(unique_name: &str) -> String {
-    unique_name.rsplit('/').next().unwrap_or(unique_name).to_owned()
+    unique_name
+        .rsplit('/')
+        .next()
+        .unwrap_or(unique_name)
+        .to_owned()
 }
 
 impl Core {
@@ -452,6 +456,10 @@ impl Core {
 
     pub fn inventory_tab(&self) -> Option<InventoryTab> {
         Some(inventory_view::tab(&self.view()?))
+    }
+
+    pub fn build_calculator(&self) -> Option<crate::BuildCalculator> {
+        Some(crate::build_calculator::tab(&self.view()?))
     }
 
     pub fn foundry_tab(

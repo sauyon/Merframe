@@ -2,6 +2,7 @@ import type { LucideIcon } from "lucide-react";
 import {
   BarChart3,
   Boxes,
+  Calculator,
   Globe,
   GraduationCap,
   Hammer,
@@ -25,6 +26,7 @@ const NAV = [
   { to: "/arbitrations", label: "Arbitrations", icon: "arbitration" },
   { to: "/foundry", label: "Foundry", icon: Hammer },
   { to: "/inventory", label: "Inventory", icon: Boxes },
+  { to: "/builds", label: "Build Calculator", icon: Calculator },
   { to: "/relics", label: "Relic Planner", icon: Package },
   { to: "/rivens", label: "Riven Explorer", icon: Sparkles },
   { to: "/overlays", label: "Overlays", icon: Monitor },

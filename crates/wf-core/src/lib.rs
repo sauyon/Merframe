@@ -1,4 +1,5 @@
 mod account;
+mod build_calculator;
 mod catalog;
 mod comparables;
 mod delta;
@@ -24,6 +25,9 @@ mod text;
 mod trade;
 mod view;
 
+pub use build_calculator::{
+    BuildAbility, BuildCalculator, BuildConfig, BuildEquipment, BuildShard, BuildSlot,
+};
 pub use catalog::{Catalog, VaultStatus};
 pub use comparables::{ComparableAttribute, ComparableListing, ComparedStat, RivenComparables};
 pub use delta::ItemDelta;
